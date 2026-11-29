@@ -106,7 +106,10 @@ button:disabled{opacity:.55;cursor:default}
 var f = document.getElementById('f'),
     pw = document.getElementById('pw'),
     go = document.getElementById('go'),
-    err = document.getElementById('err');
+    err = document.getElementById('err'),
+    loginURL = location.pathname.replace(/\/+$/, ''),
+    appURL = location.pathname.replace(/\/login\/?$/, '/');
+if(!/\/login$/.test(loginURL)) loginURL += '/login';
 // 后端读的是 r.FormValue("password")，必须是表单编码；发 JSON 会静默 401
 // 并烧掉 8 次 / 2 分钟的失败额度。
 f.onsubmit = function(e){
@@ -114,12 +117,12 @@ f.onsubmit = function(e){
   if(!pw.value){ err.textContent = '口令不能为空'; pw.focus(); return; }
   go.disabled = true;
   err.textContent = '';
-  fetch('login', {
+  fetch(loginURL, {
     method: 'POST',
     headers: {'Content-Type': 'application/x-www-form-urlencoded'},
     body: new URLSearchParams({password: pw.value}).toString()
   }).then(function(r){
-    if(r.ok){ location.reload(); return; }
+    if(r.ok){ location.replace(appURL + location.search + location.hash); return; }
     return r.json().catch(function(){ return {}; }).then(function(d){
       err.textContent = d.error || '登录失败';
       go.disabled = false;

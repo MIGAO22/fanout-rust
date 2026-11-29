@@ -205,6 +205,7 @@ async fn main() -> Result<()> {
     let mut app = Router::new()
         .route("/", get(web::index))
         .route("/login", get(web::login_page).post(auth::login))
+        .route("/login/", get(web::login_page).post(auth::login))
         .route("/logout", get(auth::logout).post(auth::logout))
         .route("/:file", get(web::asset))
         .route("/api/health", get(api::health))

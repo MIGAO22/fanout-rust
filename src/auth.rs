@@ -213,14 +213,18 @@ pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     (h, Json(json!({"ok": true}))).into_response()
 }
 
+fn public_auth_path(path: &str) -> bool {
+    matches!(path.trim_end_matches('/'), "/login" | "/logout" | "/sub")
+}
+
 pub async fn require_auth(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
     let auth = &state.auth;
-    let path = req.uri().path().to_string();
-    if path == "/login" || path == "/logout" || path == "/sub" {
+    let path = req.uri().path();
+    if public_auth_path(path) {
         return next.run(req).await;
     }
     if let Some(t) = cookie_token(req.headers()) {

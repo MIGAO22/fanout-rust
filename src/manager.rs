@@ -13,6 +13,7 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 
 use crate::{
     config::WebSettings,
+    ipquality::{IpQualityStore, LOOP_INTERVAL as IP_QUALITY_INTERVAL},
     jobs::{JobHandle, JobStore},
     models::{Exit, Node, PersistedTunnel, RegionStat, SocksCred, TunnelState, MAX_EXITS},
     node_health::NodeHealthStore,
@@ -257,6 +258,7 @@ pub struct Manager {
     pub settings: Arc<RwLock<WebSettings>>,
     pub nodes: NodeCache,
     pub node_health: Arc<NodeHealthStore>,
+    pub quality: Arc<IpQualityStore>,
     pub jobs: Arc<JobStore>,
     factory: Arc<dyn TunnelFactory>,
     pub tunnels: Arc<Mutex<HashMap<usize, Arc<Tunnel>>>>,
@@ -282,6 +284,7 @@ impl Manager {
             settings,
             nodes: NodeCache::default(),
             node_health: Arc::new(NodeHealthStore::default()),
+            quality: Arc::new(IpQualityStore::default()),
             jobs,
             factory,
             tunnels: Arc::new(Mutex::new(HashMap::new())),
@@ -311,6 +314,8 @@ impl Manager {
 
     pub async fn update_settings(&self, next: WebSettings) -> Result<()> {
         let next = next.normalized();
+        let strict_now = next.conn.ip_quality_strict;
+        let strict_was = self.settings().await.conn.ip_quality_strict;
         {
             let _file_guard = crate::config::settings_file_lock()
                 .lock()
@@ -318,6 +323,18 @@ impl Manager {
             crate::config::save_settings(&self.dir, &next)?;
         }
         *self.settings.write().await = next;
+        if strict_now && !strict_was {
+            let me = self.clone();
+            tokio::spawn(async move {
+                // 刚打开时逐轮换掉不合格出口，直到这一轮没有可换的为止。
+                for _ in 0..40 {
+                    if me.enforce_exit_quality().await == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            });
+        }
         Ok(())
     }
 
@@ -466,6 +483,66 @@ impl Manager {
         }
         if changed {
             self.persist().await.ok();
+        }
+    }
+
+    /// 复核正在使用的出口 IP 类型：不达标的出口马上换节点，新出口在建立时会被再检一遍。
+    /// 检测服务不可用时保留现有出口，不把外部故障当成节点故障。返回本轮换掉的出口数。
+    pub async fn enforce_exit_quality(&self) -> usize {
+        let s = self.settings().await;
+        if !s.conn.ip_quality_strict || self.closing.load(Ordering::Acquire) {
+            return 0;
+        }
+        let limit = s.conn.reconnect_limit.max(1);
+        let mut replaced = 0usize;
+        for t in self.tunnels().await {
+            if replaced >= limit {
+                break;
+            }
+            if t.status().await != "up" {
+                continue;
+            }
+            let ip = t.exit_ip().await;
+            if ip.is_empty() {
+                continue;
+            }
+            if self.quality.cached(&ip).await.is_none() && self.quality.recently_failed(&ip).await {
+                continue;
+            }
+            let Some(quality) = self.quality.check(&ip).await else {
+                continue;
+            };
+            if quality.pass {
+                continue;
+            }
+            let host = t.host().await;
+            let why = format!(
+                "出口 {ip} 检测为 {}，不是家庭宽带/原生/单播",
+                quality.label()
+            );
+            tracing::info!("隧道 {} {why}，换节点", t.slot);
+            self.observability.record_event(
+                t.slot,
+                host.clone(),
+                t.generation(),
+                "exit_quality_down",
+                "starting",
+                &why,
+            );
+            self.avoid_failed(&t, &host).await;
+            self.reconnect(t.clone(), host).await;
+            replaced += 1;
+        }
+        replaced
+    }
+
+    pub async fn ip_quality_loop(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(IP_QUALITY_INTERVAL).await;
+            if self.closing.load(Ordering::Acquire) {
+                return;
+            }
+            self.enforce_exit_quality().await;
         }
     }
 
@@ -776,7 +853,11 @@ impl Manager {
 
     async fn candidates_for(&self, t: &Arc<Tunnel>, prefer_current: bool) -> Vec<Node> {
         let s = self.settings().await;
-        let nodes = self.nodes.nodes(s.residential_only()).await;
+        let mut nodes = self.nodes.nodes(s.residential_only()).await;
+        if s.conn.ip_quality_strict {
+            let rejected = self.quality.rejected_ips().await;
+            nodes.retain(|node| node.ip.is_empty() || !rejected.contains(&node.ip));
+        }
         let first = t.node().await;
         let region = if first.country_code.is_empty() {
             String::new()
@@ -927,6 +1008,35 @@ impl Manager {
                 Ok(ip) => {
                     if generation != t.generation() || !self.active(t).await {
                         return (false, last);
+                    }
+                    if settings.conn.ip_quality_strict {
+                        match self.quality.check(&ip).await {
+                            Some(quality) if !quality.pass => {
+                                let why = format!(
+                                    "出口 {ip} 检测为 {}，不是家庭宽带/原生/单播，已剔除并换下一个节点",
+                                    quality.label()
+                                );
+                                self.node_health.record_probe(
+                                    &node.hostname,
+                                    false,
+                                    None,
+                                    quarantine,
+                                );
+                                self.observability.record_failure(
+                                    t.slot,
+                                    node.hostname.clone(),
+                                    generation,
+                                    "exit_quality_rejected",
+                                    &why,
+                                );
+                                tracing::info!("隧道 {} 出口质检不达标：{why}", t.slot);
+                                let _ = t.runtime.stop().await;
+                                self.avoid_failed(t, &node.hostname).await;
+                                last = why;
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
                     t.set_up(ip).await;
                     self.node_health.record_connect(
@@ -1167,6 +1277,11 @@ impl Manager {
             } else {
                 "unknown"
             };
+            let ip_quality = if s.exit_ip.is_empty() {
+                None
+            } else {
+                self.quality.cached(&s.exit_ip).await
+            };
             out.push(Exit {
                 slot: s.slot,
                 port: s.port,
@@ -1187,6 +1302,7 @@ impl Manager {
                 node_sessions,
                 node_stats_at,
                 node_stats_source: node_stats_source.to_string(),
+                ip_quality,
                 metrics: metrics.get(&s.slot).cloned(),
             });
         }

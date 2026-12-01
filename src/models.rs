@@ -99,6 +99,8 @@ pub struct Exit {
     pub node_stats_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub node_stats_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_quality: Option<crate::ipquality::IpQuality>,
     #[serde(default)]
     pub metrics: Option<crate::observability::ExitMetricsSnapshot>,
 }
@@ -217,6 +219,8 @@ pub struct ExitsView {
     pub panel_info: String,
     pub public_ip: String,
     pub warp: WarpOverview,
+    #[serde(default)]
+    pub ip_quality_strict: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

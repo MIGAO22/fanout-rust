@@ -1253,6 +1253,12 @@ html[data-theme="dark"] .scr{background:rgba(0,0,0,.62)}
               <div class="hint" id="setResiHint">vpngate 里混着一批它自己的机房机器，出口一眼看得出是数据中心。
                 开着就只挑志愿者家宽。</div>
               <div class="divider"></div>
+              <label class="sw"><input type="checkbox" id="setIpQualityStrict"><span class="track"></span>
+                <span>出口 IP 严格质检（ipi6）</span></label>
+              <div class="hint" id="setIpQualityHint">打开后每个出口都会拿实际出口 IP 去 ipi6.com 查类型，
+                必须同时是「家庭宽带 + 原生 IP + 单播 IP」才保留；判成机房/商业/任播等类型的出口会被剔除并自动换节点，
+                新出口建好后再复检，直到全部达标。检测服务连不上时保留现有出口，不会误删。</div>
+              <div class="divider"></div>
               <div class="field">
                 <label>挑节点排序</label>
                 <select class="inp" id="setScoreMode">

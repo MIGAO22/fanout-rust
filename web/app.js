@@ -520,6 +520,17 @@ function exitCard(e){
     + ICON.users + (gateSource === 'unknown' ? '—'
       : num(e.node_sessions) + ' 人' + (gateSource === 'last_known' ? ' · 旧' : ''))
     + '</span>';
+  // 出口类型只信 ipi6 的三轴判定：家庭宽带 + 原生 IP + 单播 IP 同时成立才算家宽。
+  const q = e.ip_quality;
+  const qAge = q && q.checked_at ? '，' + (agoFrom(q.checked_at) || '刚刚') + '检测' : '';
+  const ipType = q
+    ? '<span class="badge ' + (q.pass ? 'ok' : 'bad') + '" title="ipi6 出口类型：'
+      + esc(q.label || (q.line_type + '/' + q.quality_type + '/' + q.address_type))
+      + (q.score >= 0 ? ' · 质量分 ' + q.score : '') + qAge + '">'
+      + esc(q.pass ? '家宽' : q.line_type) + '</span>'
+    : (view.ip_quality_strict && st === 'up'
+      ? '<span class="badge warn" title="严格质检已开，但还没拿到这个出口 IP 的类型（检测服务可能连不上），暂不剔除">待检测</span>'
+      : '');
   const slot = '<span class="it">#' + e.slot + '</span>';
   const m = e.metrics;
   const trafficUp = num(m && m.traffic_up_bytes);
@@ -575,7 +586,7 @@ function exitCard(e){
     + '</div>'
     + '<div class="ip"><span class="lbl">出口</span>'
     +   '<span class="copyable" data-copy="' + esc(e.exit_ip || '') + '" title="复制出口 IP">'
-    +     ip + '</span></div>'
+    +     ip + '</span>' + ipType + '</div>'
     + warp
     + '<div class="meta">' + slot + since + speed + gateUsers + aead + '</div>'
     + metrics
@@ -2022,6 +2033,7 @@ async function loadSettingsPage(){
     $('#setScoreMode').value = c.score_mode || DEF.score_mode;
     $('#setAeadOnly').checked = !!c.aead_only;
     $('#setSmartSelection').checked = c.smart_selection !== false;
+    $('#setIpQualityStrict').checked = !!c.ip_quality_strict;
     setV('#setMinDwell', c.min_dwell_secs ?? DEF.min_dwell_secs);
     setV('#setSwitchCooldown', c.switch_cooldown_secs ?? DEF.switch_cooldown_secs);
     setV('#setNodeQuarantine', c.node_quarantine_secs ?? DEF.node_quarantine_secs);
@@ -2419,6 +2431,7 @@ $('#setSave').onclick = async e => {
     min_dwell_secs:   getV('#setMinDwell', DEF.min_dwell_secs),
     switch_cooldown_secs: getV('#setSwitchCooldown', DEF.switch_cooldown_secs),
     node_quarantine_secs: getV('#setNodeQuarantine', DEF.node_quarantine_secs),
+    ip_quality_strict:  $('#setIpQualityStrict').checked,
   };
   body.warp_pool = {
     enabled: $('#setWarpPoolEnabled').checked,

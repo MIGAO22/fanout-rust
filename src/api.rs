@@ -144,6 +144,7 @@ pub async fn exits(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         panel_info: status.describe.unwrap_or_default(),
         public_ip: crate::publicip::host_public_ip(),
         warp: warp_overview(&state).await,
+        ip_quality_strict: state.manager.settings().await.conn.ip_quality_strict,
     })
 }
 

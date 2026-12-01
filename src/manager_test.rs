@@ -1,6 +1,8 @@
 use super::*;
 use crate::{
+    config::ConnSettings,
     factory::UnavailableDialer,
+    ipquality::IpQuality,
     runtime::{TunnelFactory, TunnelRuntime},
     socks5::SocksDialer,
 };
@@ -359,4 +361,167 @@ async fn exits_keep_last_known_node_stats_when_gate_list_changes() {
     let exit = manager.exits().await.remove(0);
     assert_eq!(exit.node_sessions, 9);
     assert_eq!(exit.node_stats_source, "last_known");
+}
+
+fn verdict(ip: &str, line: &str, quality: &str, address: &str) -> IpQuality {
+    let pass = line == "家庭宽带" && quality == "原生 IP" && address == "单播 IP";
+    IpQuality {
+        ip: ip.into(),
+        line_type: line.into(),
+        quality_type: quality.into(),
+        address_type: address.into(),
+        score: if pass { 90 } else { 40 },
+        hosting: !pass,
+        proxy_type: String::new(),
+        checked_at: Utc::now(),
+        pass,
+    }
+}
+
+async fn quality_manager(dir: &Path, strict: bool) -> Arc<Manager> {
+    let manager = manager(dir);
+    *manager.settings.write().await = WebSettings {
+        conn: ConnSettings {
+            ip_quality_strict: strict,
+            ..ConnSettings::defaults()
+        },
+        ..WebSettings::default()
+    }
+    .normalized();
+    manager
+}
+
+fn node_at(name: &str, ip: &str) -> Node {
+    Node {
+        hostname: name.into(),
+        ip: ip.into(),
+        country_code: "JP".into(),
+        country: "Japan".into(),
+        ..Node::default()
+    }
+}
+
+#[tokio::test]
+async fn strict_quality_refuses_a_data_center_exit_and_keeps_trying() {
+    let temporary = tempfile::tempdir().unwrap();
+    let manager = quality_manager(temporary.path(), true).await;
+    manager
+        .nodes
+        .replace(vec![node("node-1"), node("node-2")])
+        .await;
+    let runtime = Arc::new(MockRuntime::new(new_socks_cred(), false));
+    let tunnel = Tunnel::new(1, 30_001, new_socks_cred(), node("node-1"), runtime.clone());
+    manager.tunnels.lock().await.insert(1, tunnel.clone());
+    manager
+        .quality
+        .remember(verdict("203.0.113.10", "IDC 机房", "原生 IP", "单播 IP"))
+        .await;
+
+    let (ok, why) = manager
+        .try_candidates(&tunnel, false, false, tunnel.generation())
+        .await;
+    assert!(!ok, "机房出口不能算建立成功");
+    assert!(why.contains("IDC 机房"), "{why}");
+    assert_eq!(runtime.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(runtime.stops.load(Ordering::SeqCst), 2);
+    assert_ne!(tunnel.status().await, "up");
+}
+
+#[tokio::test]
+async fn strict_quality_accepts_a_verified_home_broadband_exit() {
+    let temporary = tempfile::tempdir().unwrap();
+    let manager = quality_manager(temporary.path(), true).await;
+    manager.nodes.replace(vec![node("node-1")]).await;
+    let runtime = Arc::new(MockRuntime::new(new_socks_cred(), false));
+    let tunnel = Tunnel::new(1, 30_001, new_socks_cred(), node("node-1"), runtime.clone());
+    manager.tunnels.lock().await.insert(1, tunnel.clone());
+    manager
+        .quality
+        .remember(verdict("203.0.113.10", "家庭宽带", "原生 IP", "单播 IP"))
+        .await;
+
+    let (ok, why) = manager
+        .try_candidates(&tunnel, false, false, tunnel.generation())
+        .await;
+    assert!(ok, "{why}");
+    assert_eq!(tunnel.status().await, "up");
+    assert_eq!(runtime.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.stops.load(Ordering::SeqCst), 0);
+
+    let exit = manager.exits().await.remove(0);
+    assert!(exit.ip_quality.as_ref().unwrap().pass);
+}
+
+#[tokio::test]
+async fn quality_gate_is_skipped_when_the_switch_is_off() {
+    let temporary = tempfile::tempdir().unwrap();
+    let manager = quality_manager(temporary.path(), false).await;
+    manager.nodes.replace(vec![node("node-1")]).await;
+    let runtime = Arc::new(MockRuntime::new(new_socks_cred(), false));
+    let tunnel = Tunnel::new(1, 30_001, new_socks_cred(), node("node-1"), runtime.clone());
+    manager.tunnels.lock().await.insert(1, tunnel.clone());
+    manager
+        .quality
+        .remember(verdict("203.0.113.10", "IDC 机房", "原生 IP", "单播 IP"))
+        .await;
+
+    let (ok, _) = manager
+        .try_candidates(&tunnel, false, false, tunnel.generation())
+        .await;
+    assert!(ok, "开关关掉就不该拦出口");
+    assert_eq!(tunnel.status().await, "up");
+}
+
+#[tokio::test]
+async fn strict_quality_excludes_rejected_node_ips_before_dialing() {
+    let temporary = tempfile::tempdir().unwrap();
+    let manager = quality_manager(temporary.path(), true).await;
+    manager
+        .nodes
+        .replace(vec![
+            node_at("node-a", "1.1.1.1"),
+            node_at("node-b", "2.2.2.2"),
+        ])
+        .await;
+    let runtime = Arc::new(MockRuntime::new(new_socks_cred(), false));
+    let tunnel = Tunnel::new(
+        1,
+        30_001,
+        new_socks_cred(),
+        node_at("node-a", "1.1.1.1"),
+        runtime,
+    );
+    manager.tunnels.lock().await.insert(1, tunnel.clone());
+    manager
+        .quality
+        .remember(verdict("2.2.2.2", "IDC 机房", "原生 IP", "单播 IP"))
+        .await;
+
+    let hosts: Vec<_> = manager
+        .candidates_for(&tunnel, false)
+        .await
+        .into_iter()
+        .map(|candidate| candidate.hostname)
+        .collect();
+    assert!(!hosts.contains(&"node-b".to_string()), "{hosts:?}");
+}
+
+#[tokio::test]
+async fn enforce_exit_quality_switches_away_from_a_rejected_exit() {
+    let temporary = tempfile::tempdir().unwrap();
+    let manager = quality_manager(temporary.path(), true).await;
+    manager.nodes.replace(vec![node("node-1")]).await;
+    let runtime = Arc::new(MockRuntime::new(new_socks_cred(), false));
+    let tunnel = Tunnel::new(1, 30_001, new_socks_cred(), node("node-1"), runtime);
+    tunnel.set_up("203.0.113.10".into()).await;
+    manager.tunnels.lock().await.insert(1, tunnel.clone());
+    manager
+        .quality
+        .remember(verdict("203.0.113.10", "静态 ISP", "原生 IP", "单播 IP"))
+        .await;
+
+    manager.enforce_exit_quality().await;
+    assert_eq!(tunnel.status().await, "starting");
+    assert!(tunnel.exit_ip().await.is_empty());
+    manager.shutdown().await;
 }

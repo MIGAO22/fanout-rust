@@ -6,6 +6,7 @@ mod config;
 mod factory;
 mod hoststats;
 mod instance;
+mod ipquality;
 mod jobs;
 mod manager;
 mod models;
@@ -199,6 +200,10 @@ async fn main() -> Result<()> {
     let session_manager = manager.clone();
     tokio::spawn(async move {
         session_manager.session_stats_loop().await;
+    });
+    let quality_manager = manager.clone();
+    tokio::spawn(async move {
+        quality_manager.ip_quality_loop().await;
     });
     if !tag.is_empty() {
         tracing::info!("非默认工作目录，本实例用 netns fo{tag}*");

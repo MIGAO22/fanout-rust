@@ -150,6 +150,9 @@ pub struct ConnSettings {
     pub switch_cooldown_secs: u64,
     #[serde(default = "default_node_quarantine_secs")]
     pub node_quarantine_secs: u64,
+    /// 只保留 ipi6 判定为「家庭宽带 + 原生 IP + 单播 IP」的出口。
+    #[serde(default)]
+    pub ip_quality_strict: bool,
 }
 
 impl WebSettings {
@@ -284,6 +287,7 @@ impl ConnSettings {
             min_dwell_secs: default_min_dwell_secs(),
             switch_cooldown_secs: default_switch_cooldown_secs(),
             node_quarantine_secs: default_node_quarantine_secs(),
+            ip_quality_strict: false,
         }
     }
 }

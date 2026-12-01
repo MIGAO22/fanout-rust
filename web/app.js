@@ -509,13 +509,17 @@ function exitCard(e){
     ? '<span class="it" title="自 ' + esc(agoFrom(e.since) || '—') + ' 起">' + ICON.clock
       + upTime(e.since) + '</span>' : '';
   const speed = e.node_speed ? '<span class="it">' + ICON.bolt + num(e.node_speed) + ' Mbps</span>' : '';
-  const gateSessionAge = e.node_stats_at
-    ? '，更新于 ' + (agoFrom(e.node_stats_at) || '刚刚')
-    : '';
-  const gateUsers = e.node_stats_at
-    ? '<span class="it" title="VPN Gate 当前会话数' + esc(gateSessionAge) + '">'
-      + ICON.users + num(e.node_sessions) + ' 人</span>'
-    : '';
+  const gateSource = e.node_stats_source || (e.node_stats_at ? 'live' : 'unknown');
+  const gateAge = e.node_stats_at ? '，更新于 ' + (agoFrom(e.node_stats_at) || '刚刚') : '';
+  const gateTitle = gateSource === 'live'
+    ? 'VPN Gate 当前会话数' + gateAge
+    : gateSource === 'last_known'
+      ? '节点已不在 VPN Gate 当前部分名单，显示最后已知会话数' + gateAge
+      : 'VPN Gate 当前未公开这个节点的实时会话数';
+  const gateUsers = '<span class="it" title="' + esc(gateTitle) + '">'
+    + ICON.users + (gateSource === 'unknown' ? '—'
+      : num(e.node_sessions) + ' 人' + (gateSource === 'last_known' ? ' · 旧' : ''))
+    + '</span>';
   const slot = '<span class="it">#' + e.slot + '</span>';
   const m = e.metrics;
   const trafficUp = num(m && m.traffic_up_bytes);

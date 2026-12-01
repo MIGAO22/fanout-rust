@@ -11,6 +11,8 @@ pub struct Node {
     pub ping: i64,
     pub speed_mbps: f64,
     pub sessions: i64,
+    #[serde(default)]
+    pub stats_updated: Option<DateTime<Utc>>,
     pub residential: bool,
     #[serde(default, skip_serializing)]
     pub config: String,
@@ -36,6 +38,12 @@ pub struct PersistedTunnel {
     pub socks_pass: Option<String>,
     #[serde(default)]
     pub prev_host: Option<String>,
+    #[serde(default)]
+    pub speed_mbps: f64,
+    #[serde(default)]
+    pub sessions: i64,
+    #[serde(default)]
+    pub stats_updated: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -89,6 +97,8 @@ pub struct Exit {
     pub node_sessions: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_stats_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub node_stats_source: String,
     #[serde(default)]
     pub metrics: Option<crate::observability::ExitMetricsSnapshot>,
 }

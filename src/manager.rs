@@ -136,11 +136,34 @@ impl Tunnel {
             socks_user: Some(cred.user),
             socks_pass: Some(cred.pass),
             prev_host: i.prev_host.clone(),
+            speed_mbps: i.node.speed_mbps,
+            sessions: i.node.sessions,
+            stats_updated: i.node.stats_updated,
         }
     }
 
     pub async fn set_node(&self, node: Node) {
         self.inner.lock().await.node = node;
+    }
+
+    pub async fn update_node_stats(
+        &self,
+        sessions: i64,
+        speed_mbps: f64,
+        updated_at: Option<chrono::DateTime<Utc>>,
+    ) -> bool {
+        let mut inner = self.inner.lock().await;
+        let node = &mut inner.node;
+        if node.sessions == sessions
+            && (node.speed_mbps - speed_mbps).abs() < f64::EPSILON
+            && node.stats_updated == updated_at
+        {
+            return false;
+        }
+        node.sessions = sessions;
+        node.speed_mbps = speed_mbps;
+        node.stats_updated = updated_at;
+        true
     }
 
     pub async fn set_status(&self, status: &str, err: &str) {
@@ -429,6 +452,23 @@ impl Manager {
         self.refresh_nodes_via_proxies(&s).await.ok();
     }
 
+    pub async fn sync_exit_session_stats(&self) {
+        let (live_nodes, snapshot_at) = self.nodes.live_node_stats().await;
+        let mut changed = false;
+        for t in self.tunnels().await {
+            let host = t.host().await;
+            let Some((sessions, speed, updated)) = live_nodes.get(&host).copied() else {
+                continue;
+            };
+            changed |= t
+                .update_node_stats(sessions, speed, updated.or(snapshot_at))
+                .await;
+        }
+        if changed {
+            self.persist().await.ok();
+        }
+    }
+
     pub async fn session_stats_loop(self: Arc<Self>) {
         let interval = Duration::from_secs(SESSION_REFRESH_SECONDS);
         loop {
@@ -440,6 +480,7 @@ impl Manager {
                 continue;
             }
             self.ensure_session_stats().await;
+            self.sync_exit_session_stats().await;
         }
     }
 
@@ -1115,7 +1156,17 @@ impl Manager {
             let aead = crate::nodes::node_supports_aead(&s.node.config);
             let (warp_ip, warp_live) = t.runtime.transit_status().await;
             let live = live_nodes.get(&s.node.hostname).copied();
-            let (node_sessions, node_speed) = live.unwrap_or((s.node.sessions, s.node.speed_mbps));
+            let (node_sessions, node_speed, node_stats_at) = match live {
+                Some((sessions, speed, _)) => (sessions, speed, live_at),
+                None => (s.node.sessions, s.node.speed_mbps, s.node.stats_updated),
+            };
+            let node_stats_source = if live.is_some() {
+                "live"
+            } else if node_stats_at.is_some() {
+                "last_known"
+            } else {
+                "unknown"
+            };
             out.push(Exit {
                 slot: s.slot,
                 port: s.port,
@@ -1134,7 +1185,8 @@ impl Manager {
                 aead,
                 node_speed,
                 node_sessions,
-                node_stats_at: live.and_then(|_| live_at),
+                node_stats_at,
+                node_stats_source: node_stats_source.to_string(),
                 metrics: metrics.get(&s.slot).cloned(),
             });
         }
@@ -1153,8 +1205,9 @@ impl Manager {
                 country: p.country.clone(),
                 country_code: p.country_code,
                 ping: 0,
-                speed_mbps: 0.0,
-                sessions: 0,
+                speed_mbps: p.speed_mbps,
+                sessions: p.sessions,
+                stats_updated: p.stats_updated,
                 residential: true,
                 config: p.config,
             };

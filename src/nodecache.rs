@@ -48,12 +48,22 @@ impl NodeCache {
         self.inner.lock().await.fetched_at.is_some()
     }
 
-    pub async fn live_node_stats(&self) -> (HashMap<String, (i64, f64)>, Option<DateTime<Utc>>) {
+    pub async fn live_node_stats(
+        &self,
+    ) -> (
+        HashMap<String, (i64, f64, Option<DateTime<Utc>>)>,
+        Option<DateTime<Utc>>,
+    ) {
         let s = self.inner.lock().await;
         let stats = s
             .nodes
             .iter()
-            .map(|node| (node.hostname.clone(), (node.sessions, node.speed_mbps)))
+            .map(|node| {
+                (
+                    node.hostname.clone(),
+                    (node.sessions, node.speed_mbps, node.stats_updated),
+                )
+            })
             .collect();
         (stats, s.fetched_at_utc)
     }

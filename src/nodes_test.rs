@@ -187,6 +187,7 @@ fn parse_node_csv_preserves_gate_fields_and_config() {
     assert_eq!(node.country_code, "JP");
     assert_eq!(node.ping, 20);
     assert_eq!(node.sessions, 3);
+    assert!(node.stats_updated.is_some());
     assert!((node.speed_mbps - 10.0).abs() < f64::EPSILON);
     assert!(node.residential);
     assert_eq!(node.config, "client\nremote 1.2.3.4 443\n");

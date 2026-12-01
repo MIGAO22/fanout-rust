@@ -318,6 +318,7 @@ async fn exits_prefer_live_vpn_gate_node_stats() {
             hostname: "node-1".into(),
             sessions: 12,
             speed_mbps: 300.0,
+            stats_updated: Some(Utc::now()),
             ..Node::default()
         }])
         .await;
@@ -329,5 +330,33 @@ async fn exits_prefer_live_vpn_gate_node_stats() {
     let exit = manager.exits().await.remove(0);
     assert_eq!(exit.node_sessions, 12);
     assert!((exit.node_speed - 300.0).abs() < f64::EPSILON);
+    assert_eq!(exit.node_stats_source, "live");
     assert!(exit.node_stats_at.is_some());
+}
+
+#[tokio::test]
+async fn exits_keep_last_known_node_stats_when_gate_list_changes() {
+    let temporary = tempfile::tempdir().unwrap();
+    let manager = manager(temporary.path());
+    let stored = Node {
+        hostname: "node-old".into(),
+        speed_mbps: 200.0,
+        sessions: 9,
+        stats_updated: Some(Utc::now()),
+        ..Node::default()
+    };
+    let runtime = Arc::new(MockRuntime::new(new_socks_cred(), false));
+    let tunnel = Tunnel::new(1, 30_001, new_socks_cred(), stored, runtime);
+    manager.tunnels.lock().await.insert(1, tunnel);
+    manager
+        .nodes
+        .replace(vec![Node {
+            hostname: "node-other".into(),
+            ..Node::default()
+        }])
+        .await;
+
+    let exit = manager.exits().await.remove(0);
+    assert_eq!(exit.node_sessions, 9);
+    assert_eq!(exit.node_stats_source, "last_known");
 }

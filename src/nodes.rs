@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use chrono::Utc;
 use csv::ReaderBuilder;
 use ipnet::Ipv4Net;
 use rand::Rng;
@@ -202,6 +203,7 @@ pub fn parse_node_csv(body: &str, score_mode: &str) -> Result<Vec<Node>> {
     }
 
     let mut nodes = Vec::new();
+    let fetched_at = Utc::now();
     for rec in &records[1..] {
         let get = |name: &str| idx.get(name).and_then(|&i| rec.get(i)).unwrap_or("");
         let cfg_b64 = get("OpenVPN_ConfigData_Base64");
@@ -225,6 +227,7 @@ pub fn parse_node_csv(body: &str, score_mode: &str) -> Result<Vec<Node>> {
             ping: parse_atoi(get("Ping")),
             speed_mbps: get("Speed").parse::<f64>().unwrap_or(0.0) / 1e6,
             sessions: parse_atoi(get("NumVpnSessions")),
+            stats_updated: Some(fetched_at),
             residential: is_residential(hostname, ip),
             config: String::from_utf8_lossy(&config).into_owned(),
         });

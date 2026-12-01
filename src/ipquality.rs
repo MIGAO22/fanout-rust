@@ -16,10 +16,13 @@ pub const LOOP_INTERVAL: Duration = Duration::from_secs(60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub fn endpoint_url() -> String {
-    std::env::var("FANOUT_IPQUALITY_URL")
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_IP_QUALITY_URL.to_owned())
+    let configured = std::env::var("FANOUT_IPQUALITY_URL").unwrap_or_default();
+    let configured = configured.trim();
+    if configured.is_empty() {
+        DEFAULT_IP_QUALITY_URL.to_owned()
+    } else {
+        configured.to_owned()
+    }
 }
 
 fn norm(value: &str) -> String {

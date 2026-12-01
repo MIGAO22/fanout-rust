@@ -512,7 +512,7 @@ impl Manager {
             let Some(quality) = self.quality.check(&ip).await else {
                 continue;
             };
-            if quality.pass {
+            if !quality.classified || quality.pass {
                 continue;
             }
             let host = t.host().await;
@@ -1011,7 +1011,7 @@ impl Manager {
                     }
                     if settings.conn.ip_quality_strict {
                         match self.quality.check(&ip).await {
-                            Some(quality) if !quality.pass => {
+                            Some(quality) if quality.classified && !quality.pass => {
                                 let why = format!(
                                     "出口 {ip} 检测为 {}，不是家庭宽带/原生/单播，已剔除并换下一个节点",
                                     quality.label()

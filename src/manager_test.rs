@@ -92,6 +92,7 @@ fn node(name: &str) -> Node {
         hostname: name.into(),
         country_code: "JP".into(),
         country: "Japan".into(),
+        residential: true,
         ..Node::default()
     }
 }
@@ -374,6 +375,7 @@ fn verdict(ip: &str, line: &str, quality: &str, address: &str) -> IpQuality {
         hosting: !pass,
         proxy_type: String::new(),
         checked_at: Utc::now(),
+        classified: true,
         pass,
     }
 }
@@ -397,6 +399,7 @@ fn node_at(name: &str, ip: &str) -> Node {
         ip: ip.into(),
         country_code: "JP".into(),
         country: "Japan".into(),
+        residential: true,
         ..Node::default()
     }
 }

@@ -80,6 +80,7 @@ async fn store_reports_rejects_and_keeps_unknown_ips_unjudged() {
             hosting: true,
             proxy_type: String::new(),
             checked_at: Utc::now(),
+            classified: true,
             pass: false,
         })
         .await;
@@ -96,9 +97,31 @@ async fn store_reports_rejects_and_keeps_unknown_ips_unjudged() {
             hosting: false,
             proxy_type: String::new(),
             checked_at: Utc::now(),
+            classified: true,
             pass: true,
         })
         .await;
     assert!(store.rejected_ips().await.is_empty());
     assert_eq!(store.cached("198.51.100.7").await.unwrap().score, 91);
+}
+
+#[tokio::test]
+async fn unclassified_payloads_never_reject_an_exit() {
+    let body = payload(json!({
+        "ip6_ip": "203.0.113.66",
+        "ip6_line_type": "内网地址",
+        "ip6_quality_type": "--",
+        "ip6_address_type_text": "内网地址"
+    }));
+    let got = parse_ipi6(&body, "203.0.113.66").unwrap();
+    assert!(!got.classified, "ipi6 没判读出来时不能当成机房");
+    assert!(!got.pass);
+
+    let store = IpQualityStore::default();
+    store.remember(got).await;
+    assert!(
+        store.rejected_ips().await.is_empty(),
+        "未判读的出口只能标成待检测，不能进剔除名单"
+    );
+    assert!(store.cached("203.0.113.66").await.is_some());
 }

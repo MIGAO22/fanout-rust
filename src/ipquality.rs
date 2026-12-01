@@ -11,6 +11,7 @@ use tokio::sync::RwLock;
 pub const DEFAULT_IP_QUALITY_URL: &str = "https://ipi6.com/api/ip";
 pub const PASS_TTL: Duration = Duration::from_secs(24 * 3600);
 pub const REJECT_TTL: Duration = Duration::from_secs(6 * 3600);
+pub const UNKNOWN_TTL: Duration = Duration::from_secs(3600);
 pub const LOOP_INTERVAL: Duration = Duration::from_secs(60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -35,6 +36,8 @@ pub struct IpQuality {
     pub hosting: bool,
     pub proxy_type: String,
     pub checked_at: DateTime<Utc>,
+    /// ipi6 是否真的给出了可判读的类型；没有判读时不能把出口当成机房剔除。
+    pub classified: bool,
     pub pass: bool,
 }
 
@@ -73,6 +76,12 @@ fn yes(data: &Value, key: &str) -> bool {
     norm(&text(data, key)) == "yes"
 }
 
+/// ipi6 用 `--` 表示查不到，内网地址也没有线路类型；这些都只能算「没判读」。
+fn usable(value: &str) -> bool {
+    let value = norm(value);
+    !value.is_empty() && value != "--" && value != "内网地址" && value != "未知"
+}
+
 pub fn parse_ipi6(body: &Value, ip: &str) -> Option<IpQuality> {
     if body.get("ok").and_then(Value::as_bool) != Some(true) {
         return None;
@@ -84,6 +93,7 @@ pub fn parse_ipi6(body: &Value, ip: &str) -> Option<IpQuality> {
     if line.is_empty() || address.is_empty() {
         return None;
     }
+    let classified = usable(&line) && usable(&quality) && usable(&address);
     let reported = text(data, "ip6_ip");
     Some(IpQuality {
         ip: if reported.is_empty() {
@@ -98,7 +108,8 @@ pub fn parse_ipi6(body: &Value, ip: &str) -> Option<IpQuality> {
         hosting: yes(data, "ip6_core_is_hosting"),
         proxy_type: text(data, "ip6_proxy_type"),
         checked_at: Utc::now(),
-        pass: passes(&line, &quality, &address),
+        classified,
+        pass: classified && passes(&line, &quality, &address),
     })
 }
 
@@ -153,14 +164,20 @@ impl IpQualityStore {
                 entry
                     .quality
                     .as_ref()
-                    .filter(|quality| !quality.pass)
+                    .filter(|quality| quality.classified && !quality.pass)
                     .map(|_| ip.clone())
             })
             .collect()
     }
 
     pub async fn remember(&self, quality: IpQuality) {
-        let ttl = if quality.pass { PASS_TTL } else { REJECT_TTL };
+        let ttl = if !quality.classified {
+            UNKNOWN_TTL
+        } else if quality.pass {
+            PASS_TTL
+        } else {
+            REJECT_TTL
+        };
         let now = std::time::Instant::now();
         self.entries.write().await.insert(
             quality.ip.clone(),

@@ -523,13 +523,13 @@ function exitCard(e){
   // 出口类型只信 ipi6 的三轴判定：家庭宽带 + 原生 IP + 单播 IP 同时成立才算家宽。
   const q = e.ip_quality;
   const qAge = q && q.checked_at ? '，' + (agoFrom(q.checked_at) || '刚刚') + '检测' : '';
-  const ipType = q
+  const ipType = q && q.classified
     ? '<span class="badge ' + (q.pass ? 'ok' : 'bad') + '" title="ipi6 出口类型：'
-      + esc(q.label || (q.line_type + '/' + q.quality_type + '/' + q.address_type))
+      + esc(q.line_type + '/' + q.quality_type + '/' + q.address_type)
       + (q.score >= 0 ? ' · 质量分 ' + q.score : '') + qAge + '">'
       + esc(q.pass ? '家宽' : q.line_type) + '</span>'
     : (view.ip_quality_strict && st === 'up'
-      ? '<span class="badge warn" title="严格质检已开，但还没拿到这个出口 IP 的类型（检测服务可能连不上），暂不剔除">待检测</span>'
+      ? '<span class="badge warn" title="严格质检已开，但 ipi6 还没给出这个出口 IP 的类型（可能连不上或没判读），暂不剔除">待检测</span>'
       : '');
   const slot = '<span class="it">#' + e.slot + '</span>';
   const m = e.metrics;

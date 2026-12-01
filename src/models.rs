@@ -84,6 +84,12 @@ pub struct Exit {
     #[serde(default)]
     pub aead: bool,
     #[serde(default)]
+    pub node_speed: f64,
+    #[serde(default)]
+    pub node_sessions: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_stats_at: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub metrics: Option<crate::observability::ExitMetricsSnapshot>,
 }
 

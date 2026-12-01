@@ -307,3 +307,27 @@ async fn automatic_switch_respects_dwell_and_cooldown_but_not_hard_failure() {
     }
     assert!(manager.automatic_switch_allowed(&tunnel, false).await);
 }
+
+#[tokio::test]
+async fn exits_prefer_live_vpn_gate_node_stats() {
+    let temporary = tempfile::tempdir().unwrap();
+    let manager = manager(temporary.path());
+    manager
+        .nodes
+        .replace(vec![Node {
+            hostname: "node-1".into(),
+            sessions: 12,
+            speed_mbps: 300.0,
+            ..Node::default()
+        }])
+        .await;
+
+    let runtime = Arc::new(MockRuntime::new(new_socks_cred(), false));
+    let tunnel = Tunnel::new(1, 30_001, new_socks_cred(), node("node-1"), runtime);
+    manager.tunnels.lock().await.insert(1, tunnel);
+
+    let exit = manager.exits().await.remove(0);
+    assert_eq!(exit.node_sessions, 12);
+    assert!((exit.node_speed - 300.0).abs() < f64::EPSILON);
+    assert!(exit.node_stats_at.is_some());
+}

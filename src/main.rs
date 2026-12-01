@@ -196,6 +196,10 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         health_manager.health_loop(health_warp, health_pools).await;
     });
+    let session_manager = manager.clone();
+    tokio::spawn(async move {
+        session_manager.session_stats_loop().await;
+    });
     if !tag.is_empty() {
         tracing::info!("非默认工作目录，本实例用 netns fo{tag}*");
     }

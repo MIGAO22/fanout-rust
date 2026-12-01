@@ -16,7 +16,7 @@ use crate::{
     jobs::{JobHandle, JobStore},
     models::{Exit, Node, PersistedTunnel, RegionStat, SocksCred, TunnelState, MAX_EXITS},
     node_health::NodeHealthStore,
-    nodecache::NodeCache,
+    nodecache::{NodeCache, SESSION_REFRESH_SECONDS},
     nodes::{
         country_label, fetch_nodes_via_socks, new_socks_cred, node_label, node_score,
         order_candidates, order_candidates_scored,
@@ -414,6 +414,33 @@ impl Manager {
             return Ok(count);
         }
         self.refresh_nodes_via_proxies(&s).await
+    }
+
+    pub async fn ensure_session_stats(&self) {
+        let s = self.settings().await;
+        if self
+            .nodes
+            .ensure_for_sessions(&s.conn.score_mode, s.residential_only())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        self.refresh_nodes_via_proxies(&s).await.ok();
+    }
+
+    pub async fn session_stats_loop(self: Arc<Self>) {
+        let interval = Duration::from_secs(SESSION_REFRESH_SECONDS);
+        loop {
+            tokio::time::sleep(interval).await;
+            if self.closing.load(Ordering::Acquire) {
+                return;
+            }
+            if self.tunnels.lock().await.is_empty() {
+                continue;
+            }
+            self.ensure_session_stats().await;
+        }
     }
 
     async fn refresh_nodes_via_proxies(&self, settings: &WebSettings) -> Result<usize> {
@@ -1080,12 +1107,15 @@ impl Manager {
             .into_iter()
             .map(|item| (item.slot, item))
             .collect();
+        let (live_nodes, live_at) = self.nodes.live_node_stats().await;
         let mut out = Vec::new();
         for t in self.tunnels().await {
             let s = t.state().await;
             let country = node_label(&s.node);
             let aead = crate::nodes::node_supports_aead(&s.node.config);
             let (warp_ip, warp_live) = t.runtime.transit_status().await;
+            let live = live_nodes.get(&s.node.hostname).copied();
+            let (node_sessions, node_speed) = live.unwrap_or((s.node.sessions, s.node.speed_mbps));
             out.push(Exit {
                 slot: s.slot,
                 port: s.port,
@@ -1102,6 +1132,9 @@ impl Manager {
                 warp_ip,
                 warp_live,
                 aead,
+                node_speed,
+                node_sessions,
+                node_stats_at: live.and_then(|_| live_at),
                 metrics: metrics.get(&s.slot).cloned(),
             });
         }

@@ -3,12 +3,16 @@ use crate::{
     nodes::{fetch_nodes_scored, selectable_nodes},
 };
 use anyhow::Result;
-use std::{sync::Arc, time::Duration};
+use chrono::{DateTime, Utc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore};
+
+pub const SESSION_REFRESH_SECONDS: u64 = 60;
 
 struct State {
     nodes: Vec<Node>,
     fetched_at: Option<std::time::Instant>,
+    fetched_at_utc: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone)]
@@ -23,6 +27,7 @@ impl Default for NodeCache {
             inner: Arc::new(Mutex::new(State {
                 nodes: Vec::new(),
                 fetched_at: None,
+                fetched_at_utc: None,
             })),
             fetch_lock: Arc::new(Semaphore::new(1)),
         }
@@ -41,6 +46,16 @@ impl NodeCache {
 
     pub async fn fetched(&self) -> bool {
         self.inner.lock().await.fetched_at.is_some()
+    }
+
+    pub async fn live_node_stats(&self) -> (HashMap<String, (i64, f64)>, Option<DateTime<Utc>>) {
+        let s = self.inner.lock().await;
+        let stats = s
+            .nodes
+            .iter()
+            .map(|node| (node.hostname.clone(), (node.sessions, node.speed_mbps)))
+            .collect();
+        (stats, s.fetched_at_utc)
     }
 
     pub async fn ensure(
@@ -63,23 +78,37 @@ impl NodeCache {
             }
         }
         let nodes = fetch_nodes_scored(Duration::from_secs(25), score_mode).await?;
-        let mut s = self.inner.lock().await;
-        s.nodes = nodes;
-        s.fetched_at = Some(std::time::Instant::now());
+        self.replace(nodes).await;
+        let s = self.inner.lock().await;
         Ok(selectable_nodes(&s.nodes, residential_only).len())
+    }
+
+    pub async fn ensure_for_sessions(
+        &self,
+        score_mode: &str,
+        residential_only: bool,
+    ) -> Result<usize> {
+        self.ensure(SESSION_REFRESH_SECONDS, score_mode, residential_only)
+            .await
     }
 
     pub async fn replace(&self, nodes: Vec<Node>) {
         let mut state = self.inner.lock().await;
-        state.nodes = nodes;
         state.fetched_at = Some(std::time::Instant::now());
+        state.fetched_at_utc = Some(Utc::now());
+        state.nodes = nodes;
     }
 
     pub async fn refresh(&self, score_mode: &str, residential_only: bool) -> Result<usize> {
         {
             let mut s = self.inner.lock().await;
             s.fetched_at = None;
+            s.fetched_at_utc = None;
         }
         self.ensure(0, score_mode, residential_only).await
     }
 }
+
+#[cfg(test)]
+#[path = "nodecache_test.rs"]
+mod tests;

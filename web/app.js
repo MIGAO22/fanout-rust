@@ -23,6 +23,7 @@ const ICON = {
   swap:'<svg viewBox="0 0 24 24"><path d="M16 3 21 8l-5 5"/><path d="M21 8H9"/><path d="M8 21 3 16l5-5"/><path d="M3 16h12"/></svg>',
   eye:'<svg viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>',
   inbox:'<svg viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.4 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.4-6.9A2 2 0 0 0 16.8 4H7.2a2 2 0 0 0-1.8 1.1z"/></svg>',
+  users:'<svg viewBox="0 0 24 24"><path d="M16 20v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2"/><circle cx="9.5" cy="8.5" r="3.5"/><path d="M17 4.6a3.5 3.5 0 0 1 0 6.8M21 20v-2a4 4 0 0 0-3-3.87"/></svg>',
 };
 
 /* ───────────── 基础工具 ───────────── */
@@ -508,6 +509,13 @@ function exitCard(e){
     ? '<span class="it" title="自 ' + esc(agoFrom(e.since) || '—') + ' 起">' + ICON.clock
       + upTime(e.since) + '</span>' : '';
   const speed = e.node_speed ? '<span class="it">' + ICON.bolt + num(e.node_speed) + ' Mbps</span>' : '';
+  const gateSessionAge = e.node_stats_at
+    ? '，更新于 ' + (agoFrom(e.node_stats_at) || '刚刚')
+    : '';
+  const gateUsers = e.node_stats_at
+    ? '<span class="it" title="VPN Gate 当前会话数' + esc(gateSessionAge) + '">'
+      + ICON.users + num(e.node_sessions) + ' 人</span>'
+    : '';
   const slot = '<span class="it">#' + e.slot + '</span>';
   const m = e.metrics;
   const trafficUp = num(m && m.traffic_up_bytes);
@@ -565,7 +573,7 @@ function exitCard(e){
     +   '<span class="copyable" data-copy="' + esc(e.exit_ip || '') + '" title="复制出口 IP">'
     +     ip + '</span></div>'
     + warp
-    + '<div class="meta">' + slot + since + speed + aead + '</div>'
+    + '<div class="meta">' + slot + since + speed + gateUsers + aead + '</div>'
     + metrics
     + '<div class="sock">'
     +   '<span class="ep">' + ICON.server + '<span>' + esc(ep) + '</span>' + auth + '</span>'

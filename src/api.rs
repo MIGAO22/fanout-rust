@@ -602,7 +602,19 @@ pub async fn client_openvpn_source(Query(q): Query<OffQuery>) -> Response {
     }
 }
 
-pub async fn client_warp_apply(State(state): State<Arc<AppState>>) -> Response {
+#[derive(Deserialize, Default)]
+pub struct WarpApplyReq {
+    /// 先问 Cloudflare 官方包索引，把上报版本改成最新版再重注册。
+    pub use_latest: Option<bool>,
+    /// 直接指定要上报的版本号；给了它就优先于 `use_latest`。
+    pub version: Option<String>,
+}
+
+pub async fn client_warp_apply(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<WarpApplyReq>>,
+) -> Response {
+    let req = body.map(|Json(req)| req).unwrap_or_default();
     let settings = state.manager.settings().await;
     if !settings.warp().enabled {
         return error(StatusCode::CONFLICT, "中转还没打开，开了才谈得上重新注册");
@@ -610,6 +622,50 @@ pub async fn client_warp_apply(State(state): State<Arc<AppState>>) -> Response {
     let tunnels = state.manager.tunnels().await;
     if tunnels.is_empty() {
         return error(StatusCode::CONFLICT, "现在没有出口，没有可重新注册的线路");
+    }
+    let current = settings
+        .warp()
+        .client_version
+        .unwrap_or_else(|| crate::clients::WARP_CLIENT_VERSION.to_string());
+    let latest = if req.use_latest.unwrap_or(false) {
+        match crate::clients::warp_latest_version().await {
+            Ok(version) => version,
+            Err(err) => {
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("问 WARP 最新版失败: {err}"),
+                )
+            }
+        }
+    } else {
+        String::new()
+    };
+    let target = match crate::clients::warp_target_version(
+        req.version.as_deref(),
+        req.use_latest.unwrap_or(false),
+        &latest,
+        &current,
+    ) {
+        Ok(target) => target,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
+    // 换上报版本前先用它试注册一次：万一 Cloudflare 不认这个号， settings 不动、
+    // 一条出口都不碰，免得把一个版本号变成整池出口的故障。
+    if target != current {
+        if let Err(err) = state.warp.probe_version(&target).await {
+            return error(
+                StatusCode::CONFLICT,
+                format!("Cloudflare 不接受上报版本 {target}（{err}），已保持原来的 {current}，没有动任何出口"),
+            );
+        }
+        let mut next = settings.clone();
+        let mut warp = next.warp();
+        warp.client_version = Some(target.clone());
+        next.warp = Some(warp);
+        if let Err(err) = state.manager.update_settings(next).await {
+            return internal(err);
+        }
+        tracing::info!("WARP 上报版本已从 {current} 改为 {target}，准备逐条重新注册");
     }
     let mut labels = Vec::with_capacity(tunnels.len() + 1);
     if !crate::clients::has_cmd("wg") {
@@ -622,7 +678,7 @@ pub async fn client_warp_apply(State(state): State<Arc<AppState>>) -> Response {
         .manager
         .jobs
         .new_job(
-            format!("按最新客户端版本重新注册 WARP（{} 条出口）", tunnels.len()),
+            format!("按 {target} 重新注册 WARP（{} 条出口）", tunnels.len()),
             labels,
         )
         .await;
@@ -639,7 +695,66 @@ pub async fn client_warp_apply(State(state): State<Arc<AppState>>) -> Response {
     Json(json!({
         "ok": true,
         "job": job.id(),
-        "message": "正在按最新客户端版本重新注册 WARP：每条出口会换一对密钥、拿到一个新的 Cloudflare 接入，出口 IP 不变"
+        "version": target,
+        "adopted": target != current,
+        "message": if target == current {
+            format!("正在按当前上报版本 {target} 重新注册：每条出口会换一对密钥、拿到一个新的 Cloudflare 接入，出口 IP 不变")
+        } else {
+            format!("已把上报版本从 {current} 改成 {target}（试注册已确认 Cloudflare 认这个号），正在逐条重新注册，出口 IP 不变")
+        }
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct WarpVersionReq {
+    pub version: Option<String>,
+}
+
+/// 只改注册时上报的客户端版本，不重连任何出口；传空字符串回到内置常量。
+pub async fn client_warp_version(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<WarpVersionReq>,
+) -> Response {
+    let wanted = req.version.unwrap_or_default().trim().to_owned();
+    let mut settings = state.manager.settings().await;
+    let mut warp = settings.warp();
+    if wanted.is_empty() {
+        warp.client_version = None;
+    } else {
+        if !crate::clients::valid_warp_version(&wanted) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "WARP 客户端版本格式不对：{wanted}（要像 {}）",
+                    crate::clients::WARP_CLIENT_VERSION
+                ),
+            );
+        }
+        if let Err(err) = state.warp.probe_version(&wanted).await {
+            return error(
+                StatusCode::CONFLICT,
+                format!("Cloudflare 不接受上报版本 {wanted}（{err}），保持原样"),
+            );
+        }
+        warp.client_version = Some(wanted);
+    }
+    settings.warp = Some(warp);
+    if let Err(err) = state.manager.update_settings(settings).await {
+        return internal(err);
+    }
+    state.warp.refresh_pool().await;
+    let now = state
+        .manager
+        .settings()
+        .await
+        .warp()
+        .client_version
+        .unwrap_or_else(|| crate::clients::WARP_CLIENT_VERSION.to_string());
+    Json(json!({
+        "ok": true,
+        "version": now,
+        "message": format!("上报版本已改成 {now}；已经在跑的出口还是旧号，下次重连或重新注册才会换过来")
     }))
     .into_response()
 }

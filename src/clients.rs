@@ -2846,6 +2846,49 @@ where
     Err(last_error.unwrap_or_else(|| anyhow!("官方 apt 源没有返回版本号")))
 }
 
+// ───────────────────────── WARP reported client version ─────────────────────────
+
+/// Cloudflare 的注册接口只认 `2026.9.3927.0` 这种点分数字版本，且它会被塞进
+/// 请求头里，所以长度也要收着。
+pub fn valid_warp_version(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 32 {
+        return false;
+    }
+    let parts: Vec<&str> = value.split('.').collect();
+    (3..=5).contains(&parts.len())
+        && parts.iter().all(|part| {
+            !part.is_empty() && part.len() <= 8 && part.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// 「按最新版本重新注册」到底该上报哪个号：显式指定 > 采用问到的最新 > 保持当前。
+pub fn warp_target_version(
+    requested: Option<&str>,
+    use_latest: bool,
+    latest: &str,
+    current: &str,
+) -> Result<String, String> {
+    if let Some(value) = requested.map(str::trim).filter(|value| !value.is_empty()) {
+        if !valid_warp_version(value) {
+            return Err(format!(
+                "WARP 客户端版本格式不对：{value}（要像 {WARP_CLIENT_VERSION}）"
+            ));
+        }
+        return Ok(value.to_owned());
+    }
+    if use_latest {
+        if latest.trim().is_empty() {
+            return Err("没能问到 WARP 的最新版本，先点一次检查更新再试".into());
+        }
+        if !valid_warp_version(latest) {
+            return Err(format!("问到的版本号不合法：{}", latest.trim()));
+        }
+        return Ok(latest.trim().to_owned());
+    }
+    Ok(current.to_owned())
+}
+
 // ───────────────────────── client status and WARP prerequisites ─────────────────────────
 
 pub trait XrayReloader: Send + Sync {
@@ -2856,6 +2899,8 @@ pub trait XrayReloader: Send + Sync {
 pub struct WarpRuntime {
     pub enabled: bool,
     pub report_version: String,
+    /// settings.json 里显式钉住过上报版本（而不是用内置常量）。
+    pub pinned: bool,
     pub account_versions: Vec<String>,
     pub store_ready: bool,
 }
@@ -2865,6 +2910,7 @@ impl Default for WarpRuntime {
         Self {
             enabled: false,
             report_version: WARP_CLIENT_VERSION.into(),
+            pinned: false,
             account_versions: Vec::new(),
             store_ready: false,
         }
@@ -2940,8 +2986,9 @@ impl ClientRuntime {
                     .pointer("/warp/client_version")
                     .and_then(serde_json::Value::as_str)
                 {
-                    if !version.is_empty() {
-                        runtime.warp.report_version = version.to_string();
+                    if !version.trim().is_empty() && valid_warp_version(version) {
+                        runtime.warp.report_version = version.trim().to_string();
+                        runtime.warp.pinned = true;
                     }
                 }
             }
@@ -3157,6 +3204,8 @@ pub async fn client_bin_status_assessment(
 
     status.warp_enabled = runtime.warp.enabled;
     status.warp_version = runtime.warp.report_version.clone();
+    status.warp_default_version = WARP_CLIENT_VERSION.into();
+    status.warp_pinned = runtime.warp.pinned;
     let dependencies = warp_probe_deps(runtime);
     status.warp_ready = dependencies.ready;
     status.warp_reason = dependencies.reason;

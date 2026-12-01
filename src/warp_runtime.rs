@@ -605,6 +605,17 @@ impl WarpService {
         self.stop_prewarm();
     }
 
+    /// 用指定上报版本做一次一次性注册，确认 Cloudflare 认这个号；账号立刻注销，
+    /// 不进账号库、不动任何在跑的出口。
+    pub async fn probe_version(&self, version: &str) -> Result<String> {
+        let account = self.register(0, version).await?;
+        let endpoint = account.endpoint.clone();
+        if let Err(error) = unregister(&self.client, &account).await {
+            tracing::warn!("WARP 试注册账号注销失败（不影响结论）: {error}");
+        }
+        Ok(endpoint)
+    }
+
     pub async fn rotate(&self, slot: usize, version: &str) -> Result<WarpAccount> {
         let slot_lock = self.slot_lock(slot).await;
         let _slot_guard = slot_lock.lock().await;

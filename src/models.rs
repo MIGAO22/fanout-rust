@@ -366,6 +366,10 @@ pub struct ClientBinStatus {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub warp_version: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub warp_default_version: String,
+    #[serde(default)]
+    pub warp_pinned: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub warp_latest: String,
     #[serde(default)]
     pub warp_has_update: bool,

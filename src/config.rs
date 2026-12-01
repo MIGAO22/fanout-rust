@@ -240,6 +240,12 @@ impl WebSettings {
             c.score_mode = "balanced".into();
         }
         if let Some(warp) = self.warp.as_mut() {
+            // 钉住的版本要能进 Cloudflare 的请求头，格式不对就当没设过，回落内置常量。
+            warp.client_version = warp.client_version.take().and_then(|version| {
+                let version = version.trim().to_owned();
+                (!version.is_empty() && crate::clients::valid_warp_version(&version))
+                    .then_some(version)
+            });
             warp.pool.normalized();
         }
         self

@@ -241,6 +241,7 @@ async fn main() -> Result<()> {
         .route("/api/client/status", get(api::client_status))
         .route("/api/client/xray/apply", post(api::client_xray_apply))
         .route("/api/client/warp/apply", post(api::client_warp_apply))
+        .route("/api/client/warp/version", post(api::client_warp_version))
         .route("/api/client/openvpn/apply", post(api::client_openvpn_apply))
         .route("/api/client/openvpn/repo", post(api::client_openvpn_repo))
         .route("/api/client/openvpn/build", post(api::client_openvpn_build))

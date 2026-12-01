@@ -1094,3 +1094,83 @@ fn empty_command_plans_fail_without_executing_anything() {
     assert!(error.is_err());
     assert!(run_upgrade_steps_within(&[], Duration::ZERO).is_ok());
 }
+
+#[test]
+fn warp_version_shape_is_limited_to_dotted_numbers() {
+    for ok in [
+        "2026.8.2115.0",
+        "2026.9.3927.0",
+        " 2026.1.2.3 ",
+        "1.2.3",
+        "1.2.3.4.5",
+    ] {
+        assert!(valid_warp_version(ok), "{ok} 应该算合法版本");
+    }
+    for bad in [
+        "",
+        "   ",
+        "2026.8.x",
+        "v2026.8.2115.0",
+        "2026.8",
+        "2026..8.1",
+        "2026.8.2115.0; rm",
+        "2026.8. 2115.0",
+        "12345678901234567890123456789012345",
+    ] {
+        assert!(!valid_warp_version(bad), "{bad:?} 不该被当成版本号");
+    }
+}
+
+#[test]
+fn warp_target_version_prefers_explicit_then_latest_then_current() {
+    assert_eq!(
+        warp_target_version(Some(" 2026.9.3927.0 "), true, "2030.1.1.1", "2026.8.2115.0").unwrap(),
+        "2026.9.3927.0"
+    );
+    assert_eq!(
+        warp_target_version(None, true, "2026.9.3927.0", "2026.8.2115.0").unwrap(),
+        "2026.9.3927.0"
+    );
+    assert_eq!(
+        warp_target_version(None, false, "", "2026.8.2115.0").unwrap(),
+        "2026.8.2115.0",
+        "没要求最新版时就该保持当前上报版本"
+    );
+    assert!(
+        warp_target_version(Some("2026.8.x"), false, "", "2026.8.2115.0")
+            .unwrap_err()
+            .contains("格式不对")
+    );
+    assert!(warp_target_version(None, true, "", "2026.8.2115.0")
+        .unwrap_err()
+        .contains("没能问到"));
+    assert!(warp_target_version(None, true, "latest", "2026.8.2115.0")
+        .unwrap_err()
+        .contains("不合法"));
+}
+
+#[test]
+fn client_runtime_reports_pinned_warp_version() {
+    let temporary = tempfile::tempdir().unwrap();
+    fs::write(
+        temporary.path().join("settings.json"),
+        json!({"warp": {"enabled": true, "client_version": "2026.9.3927.0"}}).to_string(),
+    )
+    .unwrap();
+    let runtime = ClientRuntime::detect_with(temporary.path(), "");
+    assert_eq!(runtime.warp.report_version, "2026.9.3927.0");
+    assert!(runtime.warp.pinned);
+    assert!(runtime.warp.enabled);
+
+    fs::write(
+        temporary.path().join("settings.json"),
+        json!({"warp": {"enabled": true}}).to_string(),
+    )
+    .unwrap();
+    let runtime = ClientRuntime::detect_with(temporary.path(), "");
+    assert_eq!(runtime.warp.report_version, WARP_CLIENT_VERSION);
+    assert!(
+        !runtime.warp.pinned,
+        "没钉住版本时不能报 pinned，否则界面会出现无意义的回退按钮"
+    );
+}

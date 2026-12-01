@@ -2224,6 +2224,12 @@ function paintWarpBin(c, checked){
   const canApply = !!(checked && c.warp_can_apply && c.warp_has_update && c.warp_latest && !warpBusy());
   if(canApply) $('#cliWarpApplyVer').textContent = c.warp_latest;
   apply.hidden = !canApply;
+  // 只有真的钉住过、且钉的不是内置常量时，才给「改回去」这个入口。
+  const canReset = !!(checked && c.warp_pinned && c.warp_default_version
+    && c.warp_version !== c.warp_default_version);
+  if(canReset) $('#cliWarpDefaultVer').textContent = c.warp_default_version;
+  const reset = $('#cliWarpVersionReset');
+  if(reset) reset.hidden = !canReset;
   const lines = [];
   if(!c.warp_ready && c.warp_reason) lines.push(c.warp_reason);
   else if(c.warp_need_tools)
@@ -2231,7 +2237,12 @@ function paintWarpBin(c, checked){
   if(!c.warp_enabled) lines.push('中转未开启：这个号只在中转打开后用于注册。');
   else if(checked && c.warp_stale > 0)
     lines.push('有 ' + c.warp_stale + ' 条出口还按旧版本号注册着。');
-  if(canApply) lines.push('按钮换的是上报的版本号和每条出口的密钥对，不下载任何二进制；出口 IP 不变。');
+  if(canApply) lines.push('按钮会把上报版本改成 ' + c.warp_latest
+    + '，再用它给每条出口换一对密钥重新注册：先用新版本试注册一次，Cloudflare 认了才动出口，'
+    + '不认就保持原样。全程不下载、不替换任何二进制，出口 IP 不变。');
+  if(canReset) lines.push('上报版本现在是手动钉住的 ' + c.warp_version
+    + '，可以改回内置的 ' + c.warp_default_version
+    + '；这只影响之后的注册，不会重连已经在跑的出口。');
   warpNote(lines.join('\n'));
 }
 
@@ -2277,29 +2288,61 @@ $('#cliApply').onclick = async e => {
   loadClientBin();
 };
 
-// 按最新客户端版本重新注册 WARP：换上报的版本号，每条出口换一对密钥、
-// 拿一个新的 Cloudflare 接入点。确认框里必须写明不下载任何二进制——
-// fanout 用内核 WireGuard，机器上根本没有属于它的 warp 客户端可"升级"。
+// 把上报给 Cloudflare 的客户端版本改成最新版，并逐条重新注册：每条出口换一对
+// 密钥、拿一个新的接入点。确认框里必须写明不下载任何二进制——fanout 用内核
+// WireGuard，机器上根本没有属于它的 warp 客户端可"升级"。
 $('#cliWarpApply').onclick = async e => {
   const d = binState || {};
-  if(!confirm('按 ' + ($('#cliWarpApplyVer').textContent || d.warp_latest || '最新版')
-      + ' 重新注册 WARP？\n\n现有 ' + num(d.warp_count) + ' 条出口会逐条断开重连，'
-      + '每条换一对密钥、向 Cloudflare 要一个新的接入点；节点和出口 IP 都不变。\n\n'
-      + '这一步不下载、也不替换任何二进制（fanout 用内核 WireGuard，不跑 warp-cli）。')) return;
+  const ver = $('#cliWarpApplyVer').textContent || d.warp_latest || '最新版';
+  if(!confirm('把 WARP 上报版本改成 ' + ver + ' 并逐条重新注册？\n\n现有 ' + num(d.warp_count)
+      + ' 条出口会逐条断开重连，每条换一对密钥、向 Cloudflare 要一个新的接入点；'
+      + '节点和出口 IP 都不变。\n\n会先用新版本试注册一次，Cloudflare 认了才动出口；'
+      + '不认就保持原样。这一步不下载、也不替换任何二进制（fanout 用内核 WireGuard，不跑 warp-cli）。')) return;
   const b = e.currentTarget;
   const label = b.innerHTML;
   b.disabled = true;
-  b.textContent = '已开始逐条重新注册…';
+  b.textContent = '试注册并逐条重新注册中…';
   try{
-    const r = await api('/api/client/warp/apply', {method:'POST'});
+    const r = await api('/api/client/warp/apply', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({use_latest: true}),
+    });
     toast(r.message || '已开始重新注册', 'ok');
   }catch(err){
     toast(err.message, 'bad');
     b.innerHTML = label;
     b.disabled = false;
+    loadClientBin();
+    return;
   }
   loadClientBin();
   poll();
+};
+
+// 只回退上报版本，不碰任何在跑的出口：把一个试注册失败的新版本号摘掉用。
+$('#cliWarpVersionReset').onclick = async e => {
+  const d = binState || {};
+  const back = $('#cliWarpDefaultVer').textContent || d.warp_default_version || '内置版本';
+  if(!confirm('把注册时上报的 WARP 客户端版本改回 ' + back + '？\n\n只影响之后的注册，'
+      + '不会重连已经在跑的出口；要立刻生效就再点一次「重新注册 WARP」。')) return;
+  const b = e.currentTarget;
+  const label = b.innerHTML;
+  b.disabled = true;
+  try{
+    const r = await api('/api/client/warp/version', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({version: ''}),
+    });
+    toast(r.message || '已改回 ' + back, 'ok');
+  }catch(err){
+    toast(err.message, 'bad');
+    b.innerHTML = label;
+    b.disabled = false;
+    return;
+  }
+  loadClientBin();
 };
 
 // 升级 openvpn：命令由本机发行版决定，确认框里把原文摊开再点。

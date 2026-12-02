@@ -176,6 +176,25 @@ fn concurrent_races_all_healthy_members() {
 }
 
 #[test]
+fn race_order_prefers_measured_latency_and_unknown_last() {
+    let members = vec![
+        up_member("slow", Duration::from_millis(90)),
+        up_member("unknown-b", Duration::ZERO),
+        up_member("fast", Duration::from_millis(20)),
+        up_member("unknown-a", Duration::ZERO),
+    ];
+    let ordered = order_race_members(members, |host| {
+        if host == "unknown-a" {
+            Duration::from_millis(50)
+        } else {
+            Duration::ZERO
+        }
+    });
+    let order: Vec<&str> = ordered.iter().map(|member| member.host.as_str()).collect();
+    assert_eq!(order, ["fast", "unknown-a", "slow", "unknown-b"]);
+}
+
+#[test]
 fn cooling_members_are_last_but_never_permanently_excluded() {
     let mut policy = PoolPolicy::new(POOL_MODE_SINGLE, 5);
     let cooling = PoolMember {

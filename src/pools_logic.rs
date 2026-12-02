@@ -39,6 +39,10 @@ pub const POOL_COOL_MAX: Duration = Duration::from_secs(180);
 pub const POOL_PROBE_INTERVAL: Duration = Duration::from_secs(20);
 pub const POOL_PROBE_STALE: Duration = Duration::from_secs(120);
 pub const POOL_PROBE_TARGET: &str = "1.1.1.1:443";
+/// 并发出口最多同时冲刺的出口数。
+pub const POOL_RACE_WIDTH: usize = 3;
+/// 并发出口两枪之间的错峰间隔。
+pub const POOL_RACE_STAGGER: Duration = Duration::from_millis(120);
 pub const POOL_STABLE_PROBE_INTERVAL: Duration = Duration::from_secs(20);
 pub const POOL_STABLE_SUCCESSES: u32 = 2;
 pub const POOL_STABLE_OBSERVE: Duration = Duration::from_secs(30);
@@ -1136,6 +1140,27 @@ pub fn put_first(members: &[PoolMember], host: &str) -> Vec<PoolMember> {
     }
     out.extend(members.iter().filter(|member| member.host != host).cloned());
     out
+}
+
+/// 竞速起步顺序：有样本的按延迟升序在前，无样本的保持原顺序垫底。
+/// `fallback` 用于给没有目标级样本的成员补全局延迟。
+pub fn order_race_members<F>(members: Vec<PoolMember>, fallback: F) -> Vec<PoolMember>
+where
+    F: Fn(&str) -> Duration,
+{
+    let mut keyed: Vec<(PoolMember, Duration)> = members
+        .into_iter()
+        .map(|member| {
+            let latency = if member.latency.is_zero() {
+                fallback(&member.host)
+            } else {
+                member.latency
+            };
+            (member, latency)
+        })
+        .collect();
+    keyed.sort_by_key(|(_, latency)| (latency.is_zero(), *latency));
+    keyed.into_iter().map(|(member, _)| member).collect()
 }
 
 /// Unknown (zero) samples sort before measured samples; measured samples sort

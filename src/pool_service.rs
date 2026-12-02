@@ -13,10 +13,11 @@ use crate::{
         assess_pool_fill, auto_pool_mode, canonical_pool_mode, country_fill_plan,
         country_is_preferred, creation_room, fill_avoid, fill_candidates, fill_completion_note,
         fill_failure_reason, fill_slot, host_in_pool, load_pool_store, parse_pool_seq,
-        pool_reuse_pick, pool_view, retire_slot, target_key, PoolFillState, PoolMember,
-        PoolRuntimeState, StableLease, POOL_FILL_INTERVAL, POOL_FILL_SLOT_FLOOR, POOL_FILL_WAIT_UP,
-        POOL_MODE_BALANCE, POOL_MODE_ROUND_ROBIN, POOL_MODE_SINGLE, POOL_MODE_STABLE,
-        POOL_PROBE_INTERVAL, POOL_PROBE_TARGET, POOL_TRY_TIMEOUT,
+        order_race_members, pool_reuse_pick, pool_view, retire_slot, target_key, PoolFillState,
+        PoolMember, PoolRuntimeState, StableLease, POOL_FILL_INTERVAL, POOL_FILL_SLOT_FLOOR,
+        POOL_FILL_WAIT_UP, POOL_MODE_BALANCE, POOL_MODE_ROUND_ROBIN, POOL_MODE_SINGLE,
+        POOL_MODE_STABLE, POOL_PROBE_INTERVAL, POOL_PROBE_TARGET, POOL_RACE_STAGGER,
+        POOL_RACE_WIDTH, POOL_TRY_TIMEOUT,
     },
     socks5::{serve_socks, DialGuard, DialNetwork, DialSocket, SocksDialer},
 };
@@ -292,6 +293,14 @@ impl PoolRun {
 
     fn note_success(&self, target: &str, host: &str, sample: Duration) {
         lock_unpoisoned(&self.runtime).note_target_success(target, host, sample, Utc::now());
+    }
+
+    fn member_latency(&self, host: &str) -> Duration {
+        lock_unpoisoned(&self.runtime)
+            .stats
+            .get(host)
+            .map(|stat| stat.latency)
+            .unwrap_or(Duration::ZERO)
     }
 
     fn note_failure(&self, host: &str) {
@@ -1189,8 +1198,14 @@ impl PoolService {
             if choice.order.is_empty() {
                 bail!("出口组内没有可用出口");
             }
+            let order = if choice.concurrent {
+                // 冲刺顺序：目标级延迟样本优先，没有时退到全局 EMA；未知的垫底。
+                order_race_members(choice.order, |host| run.member_latency(host))
+            } else {
+                choice.order
+            };
             let mut guarded = Vec::new();
-            for chosen in choice.order {
+            for chosen in order {
                 let Some(member) = members
                     .iter()
                     .find(|member| member.member.host == chosen.host)
@@ -2002,6 +2017,8 @@ impl PoolService {
         taken
     }
 
+    /// 对冲并发：最快出口先发，未出结果再按错峰逐级加宽（最多 POOL_RACE_WIDTH 路）。
+    /// 先成功的连接立即返回；剩余在途结果只用于更新延迟样本。
     async fn race_dial(
         run: &PoolRun,
         candidates: Vec<(ResolvedMember, DialGuard)>,
@@ -2013,26 +2030,51 @@ impl PoolService {
         if total == 0 {
             bail!("出口组内没有可用出口");
         }
+        let width = total.min(POOL_RACE_WIDTH);
         let (tx, mut rx) = mpsc::channel(total);
-        for (member, guard) in candidates {
-            let tx = tx.clone();
-            let addr = addr.to_string();
-            tokio::spawn(async move {
-                let outcome = dial_candidate_guarded(&member, network, &addr, guard).await;
-                let _ = tx.send(outcome).await;
-            });
-        }
-        drop(tx);
-
+        let mut queue = candidates.into_iter();
+        let mut started = 0usize;
+        let mut finished = 0usize;
         let mut first_error = None;
-        for index in 0..total {
-            let Some(outcome) = rx.recv().await else {
+        let mut launch_at = None;
+
+        if let Some((member, guard)) = queue.next() {
+            spawn_race_attempt(&tx, member, guard, network, addr);
+            started += 1;
+            launch_at = (started < width).then(|| tokio::time::Instant::now() + POOL_RACE_STAGGER);
+        }
+
+        loop {
+            let can_launch = started < width && started < total;
+            if can_launch {
+                if launch_at.is_none_or(|at| tokio::time::Instant::now() >= at) {
+                    if let Some((member, guard)) = queue.next() {
+                        spawn_race_attempt(&tx, member, guard, network, addr);
+                        started += 1;
+                        launch_at = Some(tokio::time::Instant::now() + POOL_RACE_STAGGER);
+                    }
+                    continue;
+                }
+            } else {
+                launch_at = None;
+                if finished == started {
+                    break;
+                }
+            }
+            let maybe = tokio::select! {
+                biased;
+                maybe = rx.recv() => maybe,
+                _ = tokio::time::sleep(POOL_RACE_STAGGER), if can_launch => continue,
+                else => break,
+            };
+            let Some(outcome) = maybe else {
                 break;
             };
+            finished += 1;
             match outcome.result {
                 Ok(socket) => {
                     run.note_success(target, &outcome.host, outcome.elapsed);
-                    let remaining = total - index - 1;
+                    let remaining = started - finished;
                     if remaining != 0 {
                         let runtime = Arc::clone(&run.runtime);
                         let late_target = target.to_string();
@@ -2052,6 +2094,10 @@ impl PoolService {
                         first_error = Some(error);
                     }
                     run.note_failure(&outcome.host);
+                    if started < width && started < total {
+                        // 失败立即补位，不必再等错峰间隔
+                        launch_at = Some(tokio::time::Instant::now());
+                    }
                 }
             }
         }
@@ -2102,6 +2148,21 @@ fn is_path_failure(error: &anyhow::Error) -> bool {
             )
         })
     })
+}
+
+fn spawn_race_attempt(
+    tx: &mpsc::Sender<AttemptOutcome>,
+    member: ResolvedMember,
+    guard: DialGuard,
+    network: DialNetwork,
+    addr: &str,
+) {
+    let tx = tx.clone();
+    let addr = addr.to_string();
+    tokio::spawn(async move {
+        let outcome = dial_candidate_guarded(&member, network, &addr, guard).await;
+        let _ = tx.send(outcome).await;
+    });
 }
 
 async fn dial_candidate_guarded(

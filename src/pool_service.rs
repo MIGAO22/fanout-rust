@@ -1335,7 +1335,19 @@ impl PoolService {
                                             latency,
                                             Instant::now(),
                                         );
-                                        if run_for_probe.stable_strong_due(&host) {
+                                        if run_for_probe.stable_no_active() {
+                                            // 组内当前没有 active：连续轻预检通过即可先晋升一个。
+                                            // 这里必须先于强验证分支执行——强验证在 WARP 抖动时
+                                            // 可能连续失败并把成功次数清零，从而让恢复永远轮不到。
+                                            service
+                                                .stable_promote_verified(
+                                                    &run_for_probe,
+                                                    &member,
+                                                    &probe_members,
+                                                    membership_epoch,
+                                                )
+                                                .await;
+                                        } else if run_for_probe.stable_strong_due(&host) {
                                             let epoch = run_for_probe.membership_epoch();
                                             match service
                                                 .stable_strong_verify(
@@ -1370,17 +1382,6 @@ impl PoolService {
                                                     );
                                                 }
                                             }
-                                        } else if run_for_probe.stable_no_active() {
-                                            // 组内当前没有 active：连续轻预检通过即可先晋升一个，
-                                            // 强验证继续在后续轮次补做，不再阻塞恢复可用。
-                                            service
-                                                .stable_promote_verified(
-                                                    &run_for_probe,
-                                                    &member,
-                                                    &probe_members,
-                                                    membership_epoch,
-                                                )
-                                                .await;
                                         }
                                     }
                                     Err(error) => {

@@ -775,6 +775,13 @@ impl StableState {
             self.previous = None;
             self.previous_until = None;
         }
+        if self
+            .transition
+            .as_ref()
+            .is_some_and(|transition| !hosts.contains(transition.to.as_str()))
+        {
+            self.transition = None;
+        }
         self.refresh_phase(members, now);
     }
 

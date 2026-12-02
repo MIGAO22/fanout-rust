@@ -272,8 +272,10 @@ impl PoolRun {
     }
 
     fn membership_changed(&self) {
+        // 只推进代际号，让在途预检结果失效；成员差异由 reconcile 收敛。
+        // 这里整体 reset 会把当前 active 出口一并打掉，成员增删/换节点频繁时
+        // 稳定模式会反复回到「无出口」状态。
         self.membership_epoch.fetch_add(1, Ordering::AcqRel);
-        lock_unpoisoned(&self.runtime).stable.reset();
     }
 
     fn membership_epoch(&self) -> u64 {

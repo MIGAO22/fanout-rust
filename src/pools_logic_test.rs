@@ -1249,6 +1249,38 @@ fn stable_membership_changes_keep_inflight_route_leases() {
 }
 
 #[test]
+fn stable_membership_growth_keeps_active_and_drops_removed_transition_target() {
+    let now = Instant::now();
+    let members = [
+        up_member("a", Duration::from_millis(50)),
+        up_member("b", Duration::from_millis(40)),
+    ];
+    let mut state = StableState::default();
+    state.reconcile(&members, now);
+    assert!(state.begin_transition("a".into(), now));
+    state.mark_verified("a", Duration::from_millis(50), now);
+    assert!(state.commit("a", &members, now));
+
+    // 成员增加不应打断当前 active
+    let grown = [
+        up_member("a", Duration::from_millis(50)),
+        up_member("b", Duration::from_millis(40)),
+        up_member("c", Duration::from_millis(30)),
+    ];
+    state.reconcile(&grown, now);
+    let status = state.status(&grown, now);
+    assert_eq!(status.active, "a");
+    assert!(status.ready);
+
+    // 正在预检的候选被移除后，transition 必须被清掉，不能卡住 Preflight
+    assert!(state.begin_transition("c".into(), now));
+    state.reconcile(&members, now);
+    let status = state.status(&members, now);
+    assert_eq!(status.active, "a");
+    assert!(status.preflight.is_empty());
+}
+
+#[test]
 fn stable_mode_is_explicit_and_never_falls_through_to_round_robin() {
     let pool = Pool {
         mode: POOL_MODE_STABLE.into(),

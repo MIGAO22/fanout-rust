@@ -894,10 +894,10 @@ impl StableState {
         health.latency = latency;
     }
 
-    /// 该出口组还没有拿到过任何出口。此时处于「首次获取出口」阶段，
-    /// 只需要轻预检通过即可晋升；强验证用来约束已经建立后的切换。
-    pub fn initial_acquisition(&self) -> bool {
-        self.active.is_none() && self.previous.is_none() && self.route_version == 0
+    /// 组内当前有没有正在服役的出口。没有时（首次或掉线恢复）
+    /// 只需要轻预检通过即可晋升；强验证用来约束从可用出口切走的路径。
+    pub fn has_active(&self) -> bool {
+        self.active.is_some()
     }
 
     /// 初始晋升用的轻量确认：不刷新强验证时间戳，只累积连续成功次数。
@@ -1029,11 +1029,9 @@ impl StableState {
         if self.active.is_some() || self.transition.is_some() || !self.eligible(members, host) {
             return false;
         }
-        // 首次拿出口（组内从未有过 active）不要求强验证，否则强预检偶发失败
-        // 会让稳定模式永远晋升不出可用出口；已建立出口后的切换仍然强制强验证。
-        if !self.initial_acquisition() && !self.strong_fresh(host, now) {
-            return false;
-        }
+        // 没有 active 时不要求强验证：此时组内本来就没有可用出口，
+        // 再拿强预检卡晋升只会让稳定模式永远取不到出口。
+        // 从可用出口切走的路径在 stable_dial 里仍然强制强验证。
         if !self.begin_transition(host.to_string(), now) {
             return false;
         }

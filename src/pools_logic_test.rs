@@ -1203,7 +1203,7 @@ fn stable_background_promotes_a_light_verified_member_without_dial() {
 }
 
 #[test]
-fn stable_promotion_after_outage_still_requires_strong_verification() {
+fn stable_promotion_after_outage_recovers_with_light_verification() {
     let now = Instant::now();
     let members = [
         up_member("a", Duration::from_millis(50)),
@@ -1215,15 +1215,13 @@ fn stable_promotion_after_outage_still_requires_strong_verification() {
     state.mark_verified("a", Duration::from_millis(50), now);
     assert!(state.commit("a", &members, now));
 
-    // a 从成员里消失，active 被清空；此时再晋升必须重新做强验证
+    // a 从成员里消失，active 被清空；没有 active 时轻预检通过即可恢复
     state.reconcile(&members[1..], now);
     assert_eq!(state.status(&members[1..], now).active, "");
     assert!(state.begin_probe("b", now));
     state.finish_probe("b", true, Duration::from_millis(40), now);
     assert!(state.begin_probe("b", now));
     state.finish_probe("b", true, Duration::from_millis(40), now);
-    assert!(!state.promote_verified("b", &members[1..], now));
-    state.mark_verified("b", Duration::from_millis(40), now);
     assert!(state.promote_verified("b", &members[1..], now));
     assert_eq!(state.status(&members[1..], now).active, "b");
 }

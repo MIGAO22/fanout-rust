@@ -342,8 +342,8 @@ impl PoolRun {
             .mark_light_verified(host, latency, Instant::now());
     }
 
-    fn stable_initial_acquisition(&self) -> bool {
-        lock_unpoisoned(&self.runtime).stable.initial_acquisition()
+    fn stable_no_active(&self) -> bool {
+        !lock_unpoisoned(&self.runtime).stable.has_active()
     }
 
     fn stable_strong_fresh(&self, host: &str) -> bool {
@@ -1046,12 +1046,12 @@ impl PoolService {
                         }
                         continue;
                     }
-                    // 首次获取出口只做轻预检，避免强预检偶发失败导致稳定池长期没有出口；
-                    // 已有出口后的切换仍然走强预检。
-                    let initial_acquisition = run.stable_initial_acquisition();
-                    let preflight = if initial_acquisition || run.stable_strong_fresh(&host) {
+                    // 当前没有 active 时只做轻预检（本来就没有可用出口，不能被强预检卡死）；
+                    // 从可用出口切走时仍然走强预检。
+                    let light_only = run.stable_no_active();
+                    let preflight = if light_only || run.stable_strong_fresh(&host) {
                         self.stable_light_probe(member).await.map(|latency| {
-                            if initial_acquisition {
+                            if light_only {
                                 Some((latency, false))
                             } else {
                                 None
@@ -1370,9 +1370,9 @@ impl PoolService {
                                                     );
                                                 }
                                             }
-                                        } else if run_for_probe.stable_initial_acquisition() {
-                                            // 组内还没有过出口：连续轻预检通过即可先晋升一个，
-                                            // 强验证继续在后续轮次补做，不再阻塞首次可用。
+                                        } else if run_for_probe.stable_no_active() {
+                                            // 组内当前没有 active：连续轻预检通过即可先晋升一个，
+                                            // 强验证继续在后续轮次补做，不再阻塞恢复可用。
                                             service
                                                 .stable_promote_verified(
                                                     &run_for_probe,

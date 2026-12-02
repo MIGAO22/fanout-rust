@@ -428,83 +428,79 @@ async fn runtime_selection_covers_affinity_cooldown_latency_and_udp_fallback() {
     assert!(lock_unpoisoned(&run.runtime).stats["a"].is_stale(future));
 }
 
-#[tokio::test]
-async fn concurrent_dial_returns_the_winner_and_closes_late_sockets() {
-    struct DelayedTcpDialer {
-        delay: Duration,
-        socket: StdMutex<Option<TcpStream>>,
-    }
+struct DelayedTcpDialer {
+    delay: Duration,
+    socket: StdMutex<Option<TcpStream>>,
+}
 
-    #[async_trait]
-    impl SocksDialer for DelayedTcpDialer {
-        async fn dial(&self, _network: DialNetwork, _addr: &str) -> Result<DialSocket> {
-            sleep(self.delay).await;
-            let socket = self.socket.lock().unwrap().take().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotConnected, "socket already used")
-            })?;
-            Ok(DialSocket::Tcp(socket))
-        }
+#[async_trait]
+impl SocksDialer for DelayedTcpDialer {
+    async fn dial(&self, _network: DialNetwork, _addr: &str) -> Result<DialSocket> {
+        sleep(self.delay).await;
+        let socket = self.socket.lock().unwrap().take().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotConnected, "socket already used")
+        })?;
+        Ok(DialSocket::Tcp(socket))
     }
+}
 
-    async fn tcp_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind(SocketAddr::from((LOOPBACK, 0)))
-            .await
-            .unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = connect(addr).await;
-        let (server, _) = timeout(Duration::from_secs(2), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        (client, server)
-    }
-
+async fn tcp_pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind(SocketAddr::from((LOOPBACK, 0)))
         .await
         .unwrap();
-    let run = PoolRun::new(
+    let addr = listener.local_addr().unwrap();
+    let client = connect(addr).await;
+    let (server, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    (client, server)
+}
+
+async fn race_run() -> PoolRun {
+    let listener = TcpListener::bind(SocketAddr::from((LOOPBACK, 0)))
+        .await
+        .unwrap();
+    PoolRun::new(
         listener,
         &Pool {
             mode: POOL_MODE_CONCURRENT.into(),
             rr_step: 5,
             ..Pool::default()
         },
-    );
+    )
+}
+
+fn race_candidate(
+    host: &str,
+    delay_ms: u64,
+    socket: TcpStream,
+    released: Arc<std::sync::atomic::AtomicBool>,
+) -> (ResolvedMember, DialGuard) {
+    (
+        ResolvedMember {
+            member: up_member(host),
+            dialer: Some(Arc::new(DelayedTcpDialer {
+                delay: Duration::from_millis(delay_ms),
+                socket: StdMutex::new(Some(socket)),
+            })),
+            tunnel: None,
+            generation: 0,
+        },
+        DialGuard::new(move || released.store(true, std::sync::atomic::Ordering::SeqCst)),
+    )
+}
+
+#[tokio::test]
+async fn hedged_race_returns_the_first_winner_and_leaves_later_members_unused() {
+    let run = race_run().await;
     let (fast_socket, mut fast_peer) = tcp_pair().await;
     let (slow_socket, mut slow_peer) = tcp_pair().await;
     let fast_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let slow_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let fast_guard_release = Arc::clone(&fast_released);
-    let slow_guard_release = Arc::clone(&slow_released);
     let candidates = vec![
-        (
-            ResolvedMember {
-                member: up_member("slow"),
-                dialer: Some(Arc::new(DelayedTcpDialer {
-                    delay: Duration::from_millis(60),
-                    socket: StdMutex::new(Some(slow_socket)),
-                })),
-                tunnel: None,
-                generation: 0,
-            },
-            DialGuard::new(move || {
-                slow_guard_release.store(true, std::sync::atomic::Ordering::SeqCst)
-            }),
-        ),
-        (
-            ResolvedMember {
-                member: up_member("fast"),
-                dialer: Some(Arc::new(DelayedTcpDialer {
-                    delay: Duration::from_millis(1),
-                    socket: StdMutex::new(Some(fast_socket)),
-                })),
-                tunnel: None,
-                generation: 0,
-            },
-            DialGuard::new(move || {
-                fast_guard_release.store(true, std::sync::atomic::Ordering::SeqCst)
-            }),
-        ),
+        race_candidate("fast", 1, fast_socket, Arc::clone(&fast_released)),
+        race_candidate("slow", 60, slow_socket, Arc::clone(&slow_released)),
     ];
 
     let (socket, host, _guard) = timeout(
@@ -529,16 +525,77 @@ async fn concurrent_dial_returns_the_winner_and_closes_late_sockets() {
     fast_peer.read_exact(&mut payload).await.unwrap();
     assert_eq!(&payload, b"fast");
 
+    // 起步即命中：错峰窗口内的后续成员不应被拨号，socket 与租约在返回时释放
     let mut one = [0u8; 1];
     let closed = timeout(Duration::from_millis(500), slow_peer.read(&mut one))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(closed, 0, "the losing socket was not closed");
+    assert_eq!(closed, 0, "the unused candidate socket was not closed");
     timeout(Duration::from_millis(500), async {
+        while !slow_released.load(std::sync::atomic::Ordering::SeqCst) {
+            yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(lock_unpoisoned(&run.runtime).stats.contains_key("fast"));
+    assert!(!lock_unpoisoned(&run.runtime).stats.contains_key("slow"));
+    assert!(!fast_released.load(std::sync::atomic::Ordering::SeqCst));
+    drop(_guard);
+    assert!(fast_released.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn hedged_race_widens_after_the_stagger_and_closes_the_slow_loser() {
+    let run = race_run().await;
+    let (slow_socket, mut slow_peer) = tcp_pair().await;
+    let (fast_socket, mut fast_peer) = tcp_pair().await;
+    let slow_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fast_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let candidates = vec![
+        race_candidate("slow", 400, slow_socket, Arc::clone(&slow_released)),
+        race_candidate("fast", 1, fast_socket, Arc::clone(&fast_released)),
+    ];
+
+    let started = std::time::Instant::now();
+    let (socket, host, _guard) = timeout(
+        Duration::from_secs(2),
+        PoolService::race_dial(
+            &run,
+            candidates,
+            DialNetwork::Tcp,
+            "example.com:443",
+            "example.com",
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(host, "fast");
+    assert!(
+        started.elapsed() >= Duration::from_millis(90),
+        "第二枪应在错峰间隔之后才发射"
+    );
+    let DialSocket::Tcp(mut winner) = socket else {
+        panic!("TCP race returned a UDP socket");
+    };
+    winner.write_all(b"fast").await.unwrap();
+    let mut payload = [0u8; 4];
+    fast_peer.read_exact(&mut payload).await.unwrap();
+    assert_eq!(&payload, b"fast");
+
+    // 慢的一枪在后台完成：socket 关闭、样本入账、租约释放
+    let mut one = [0u8; 1];
+    let closed = timeout(Duration::from_secs(2), slow_peer.read(&mut one))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed, 0, "the losing socket was not closed");
+    timeout(Duration::from_secs(2), async {
         loop {
-            if lock_unpoisoned(&run.runtime).stats.len() == 2
-                && slow_released.load(std::sync::atomic::Ordering::SeqCst)
+            if slow_released.load(std::sync::atomic::Ordering::SeqCst)
+                && lock_unpoisoned(&run.runtime).stats.contains_key("slow")
             {
                 break;
             }
@@ -548,12 +605,11 @@ async fn concurrent_dial_returns_the_winner_and_closes_late_sockets() {
     .await
     .unwrap();
     assert!(lock_unpoisoned(&run.runtime).stats.contains_key("fast"));
-    assert!(lock_unpoisoned(&run.runtime).stats.contains_key("slow"));
     assert!(!fast_released.load(std::sync::atomic::Ordering::SeqCst));
-    assert!(slow_released.load(std::sync::atomic::Ordering::SeqCst));
     drop(_guard);
     assert!(fast_released.load(std::sync::atomic::Ordering::SeqCst));
 }
+
 
 #[tokio::test]
 async fn dialing_with_no_resolved_tunnel_fails_closed() {

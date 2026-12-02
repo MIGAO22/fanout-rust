@@ -303,24 +303,6 @@ impl PoolRun {
             .unwrap_or(Duration::ZERO)
     }
 
-    /// 隧道实时负载快照：活跃连接数与上下行合计速率（bit/s）。
-    fn slot_loads(&self) -> HashMap<usize, (u64, u64)> {
-        self.inner
-            .manager
-            .observability
-            .snapshots()
-            .into_iter()
-            .map(|snapshot| {
-                (
-                    snapshot.slot,
-                    (
-                        snapshot.active_connections,
-                        snapshot.up_bps.max(0.0) as u64 + snapshot.down_bps.max(0.0) as u64,
-                    ),
-                )
-            })
-            .collect()
-    }
 
     fn note_failure(&self, host: &str) {
         lock_unpoisoned(&self.runtime).note_failure(host, Utc::now());
@@ -1156,6 +1138,25 @@ impl PoolService {
                 Err(error)
             }
         }
+    }
+
+    /// 隧道实时负载快照：活跃连接数与上下行合计速率（bit/s）。
+    fn slot_loads(&self) -> HashMap<usize, (u64, u64)> {
+        self.inner
+            .manager
+            .observability
+            .snapshots()
+            .into_iter()
+            .map(|snapshot| {
+                (
+                    snapshot.slot,
+                    (
+                        snapshot.active_connections,
+                        snapshot.up_bps.max(0.0) as u64 + snapshot.down_bps.max(0.0) as u64,
+                    ),
+                )
+            })
+            .collect()
     }
 
     /// Selects and dials a pool member, returning the chosen hostname as well

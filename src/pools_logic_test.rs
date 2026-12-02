@@ -1176,7 +1176,7 @@ fn stable_dial_success_smooths_faster_samples_without_underflow() {
 }
 
 #[test]
-fn stable_background_promotes_a_fresh_verified_member_without_dial() {
+fn stable_background_promotes_a_light_verified_member_without_dial() {
     let now = Instant::now();
     let members = [
         up_member("a", Duration::from_millis(50)),
@@ -1190,18 +1190,42 @@ fn stable_background_promotes_a_fresh_verified_member_without_dial() {
 
     assert!(state.begin_probe("b", now));
     state.finish_probe("b", true, Duration::from_millis(40), now);
+    assert!(!state.promote_verified("b", &members, now));
     assert!(state.begin_probe("b", now));
     state.finish_probe("b", true, Duration::from_millis(40), now);
-    assert!(!state.promote_verified("b", &members, now));
-
-    state.mark_verified("a", Duration::from_millis(50), now);
-    assert!(!state.promote_verified("a", &members, now + Duration::from_secs(31)));
-    assert!(state.promote_verified("a", &members, now));
+    // 首次获取出口只要求连续轻预检通过，不再要求强验证
+    assert!(state.promote_verified("b", &members, now));
     let status = state.status(&members, now);
-    assert_eq!(status.active, "a");
+    assert_eq!(status.active, "b");
     assert!(status.ready);
     assert_eq!(status.standby, 4);
-    assert!(!state.promote_verified("b", &members, now));
+    assert!(!state.promote_verified("a", &members, now));
+}
+
+#[test]
+fn stable_promotion_after_outage_still_requires_strong_verification() {
+    let now = Instant::now();
+    let members = [
+        up_member("a", Duration::from_millis(50)),
+        up_member("b", Duration::from_millis(40)),
+    ];
+    let mut state = StableState::default();
+    state.reconcile(&members, now);
+    assert!(state.begin_transition("a".into(), now));
+    state.mark_verified("a", Duration::from_millis(50), now);
+    assert!(state.commit("a", &members, now));
+
+    // a 从成员里消失，active 被清空；此时再晋升必须重新做强验证
+    state.reconcile(&members[1..], now);
+    assert_eq!(state.status(&members[1..], now).active, "");
+    assert!(state.begin_probe("b", now));
+    state.finish_probe("b", true, Duration::from_millis(40), now);
+    assert!(state.begin_probe("b", now));
+    state.finish_probe("b", true, Duration::from_millis(40), now);
+    assert!(!state.promote_verified("b", &members[1..], now));
+    state.mark_verified("b", Duration::from_millis(40), now);
+    assert!(state.promote_verified("b", &members[1..], now));
+    assert_eq!(state.status(&members[1..], now).active, "b");
 }
 
 #[test]

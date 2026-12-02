@@ -336,6 +336,16 @@ impl PoolRun {
             .mark_verified(host, latency, Instant::now());
     }
 
+    fn stable_mark_light_verified(&self, host: &str, latency: Duration) {
+        lock_unpoisoned(&self.runtime)
+            .stable
+            .mark_light_verified(host, latency, Instant::now());
+    }
+
+    fn stable_initial_acquisition(&self) -> bool {
+        lock_unpoisoned(&self.runtime).stable.initial_acquisition()
+    }
+
     fn stable_strong_fresh(&self, host: &str) -> bool {
         lock_unpoisoned(&self.runtime)
             .stable
@@ -1036,12 +1046,21 @@ impl PoolService {
                         }
                         continue;
                     }
-                    let preflight = if run.stable_strong_fresh(&host) {
-                        self.stable_light_probe(member).await.map(|_| None)
+                    // 首次获取出口只做轻预检，避免强预检偶发失败导致稳定池长期没有出口；
+                    // 已有出口后的切换仍然走强预检。
+                    let initial_acquisition = run.stable_initial_acquisition();
+                    let preflight = if initial_acquisition || run.stable_strong_fresh(&host) {
+                        self.stable_light_probe(member).await.map(|latency| {
+                            if initial_acquisition {
+                                Some((latency, false))
+                            } else {
+                                None
+                            }
+                        })
                     } else {
                         self.stable_preflight(run, member, membership_epoch)
                             .await
-                            .map(Some)
+                            .map(|latency| Some((latency, true)))
                     };
                     match preflight {
                         Ok(verified_latency) => {
@@ -1051,8 +1070,12 @@ impl PoolService {
                                 run.stable_abort_transition(&policy_members);
                                 continue;
                             }
-                            if let Some(latency) = verified_latency {
-                                run.stable_mark_verified(&host, latency);
+                            if let Some((latency, strong)) = verified_latency {
+                                if strong {
+                                    run.stable_mark_verified(&host, latency);
+                                } else {
+                                    run.stable_mark_light_verified(&host, latency);
+                                }
                             }
                             if run.stable_commit(&host, &policy_members) {
                                 if let Some(lease) =
@@ -1347,6 +1370,17 @@ impl PoolService {
                                                     );
                                                 }
                                             }
+                                        } else if run_for_probe.stable_initial_acquisition() {
+                                            // 组内还没有过出口：连续轻预检通过即可先晋升一个，
+                                            // 强验证继续在后续轮次补做，不再阻塞首次可用。
+                                            service
+                                                .stable_promote_verified(
+                                                    &run_for_probe,
+                                                    &member,
+                                                    &probe_members,
+                                                    membership_epoch,
+                                                )
+                                                .await;
                                         }
                                     }
                                     Err(error) => {

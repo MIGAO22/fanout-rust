@@ -894,6 +894,23 @@ impl StableState {
         health.latency = latency;
     }
 
+    /// 该出口组还没有拿到过任何出口。此时处于「首次获取出口」阶段，
+    /// 只需要轻预检通过即可晋升；强验证用来约束已经建立后的切换。
+    pub fn initial_acquisition(&self) -> bool {
+        self.active.is_none() && self.previous.is_none() && self.route_version == 0
+    }
+
+    /// 初始晋升用的轻量确认：不刷新强验证时间戳，只累积连续成功次数。
+    pub fn mark_light_verified(&mut self, host: &str, latency: Duration, now: Instant) {
+        let health = self.health.entry(host.to_string()).or_default();
+        health.health = StableHealth::Healthy;
+        health.successes = health.successes.max(POOL_STABLE_SUCCESSES);
+        health.failures = 0;
+        health.last_success = Some(now);
+        health.retry_at = None;
+        health.latency = latency;
+    }
+
     pub fn strong_fresh(&self, host: &str, now: Instant) -> bool {
         self.health
             .get(host)
@@ -1009,11 +1026,12 @@ impl StableState {
     }
 
     pub fn promote_verified(&mut self, host: &str, members: &[PoolMember], now: Instant) -> bool {
-        if self.active.is_some()
-            || self.transition.is_some()
-            || !self.eligible(members, host)
-            || !self.strong_fresh(host, now)
-        {
+        if self.active.is_some() || self.transition.is_some() || !self.eligible(members, host) {
+            return false;
+        }
+        // 首次拿出口（组内从未有过 active）不要求强验证，否则强预检偶发失败
+        // 会让稳定模式永远晋升不出可用出口；已建立出口后的切换仍然强制强验证。
+        if !self.initial_acquisition() && !self.strong_fresh(host, now) {
             return false;
         }
         if !self.begin_transition(host.to_string(), now) {

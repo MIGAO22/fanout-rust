@@ -1368,13 +1368,44 @@ impl Manager {
         loop {
             let s = self.settings().await;
             tokio::time::sleep(Duration::from_secs(s.conn.health_interval)).await;
+            // 单轮巡检必须有硬上限：任何锁等待或子探针挂起都不能让巡检整体停摆，
+            // 否则掉线的隧道永远不会被重连，稳定模式也就永远拿不到出口。
+            let budget = Duration::from_secs(
+                s.conn
+                    .health_timeout
+                    .saturating_mul(10)
+                    .max(HEALTH_PASS_MIN_SECS),
+            );
+            let pass = self.health_pass(&warp, &pools, &mut fails, &mut warp_fail_since);
+            if tokio::time::timeout(budget, pass).await.is_err() {
+                tracing::warn!(
+                    "健康巡检单轮超过 {} 秒未完成，已中止本轮并继续下一轮",
+                    budget.as_secs()
+                );
+            }
+        }
+    }
+
+    async fn health_pass(
+        &self,
+        warp: &Arc<WarpService>,
+        pools: &Arc<PoolService>,
+        fails: &mut HashMap<usize, u32>,
+        warp_fail_since: &mut HashMap<usize, Instant>,
+    ) {
+        {
+            let s = self.settings().await;
             let warp_enabled = s.warp().enabled;
             let tunnels = self.tunnels().await;
             let active_slots: HashSet<_> = tunnels.iter().map(|tunnel| tunnel.slot).collect();
             fails.retain(|slot, _| active_slots.contains(slot));
             warp_fail_since.retain(|slot, _| active_slots.contains(slot));
-            if let Err(error) = warp.prune(&active_slots).await {
-                tracing::warn!("清理停止槽位的 WARP 注册失败: {error}");
+            match tokio::time::timeout(WARP_PRUNE_LIMIT, warp.prune(&active_slots)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!("清理停止槽位的 WARP 注册失败: {error}");
+                }
+                Err(_) => tracing::warn!("清理停止槽位的 WARP 注册超时，稍后重试"),
             }
             let warp_timeout =
                 Duration::from_secs(s.conn.warp_handshake_timeout.saturating_mul(60));
@@ -1481,8 +1512,24 @@ impl Manager {
                     }
                 }));
             }
-            for task in tasks {
-                if let Ok((t, ok, why, certain, warp_pending)) = task.await {
+            let probe_budget = Duration::from_secs(
+                s.conn
+                    .health_timeout
+                    .saturating_mul(6)
+                    .max(HEALTH_PROBE_MIN_SECS),
+            );
+            for mut task in tasks {
+                let result = match tokio::time::timeout(probe_budget, &mut task).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        // 阻塞探针可能永远不返回（例如命名空间里的命令挂住），
+                        // 放弃该探针，不能让整轮巡检跟着挂死。
+                        task.abort();
+                        tracing::warn!("健康巡检探针超时，已放弃该探针");
+                        continue;
+                    }
+                };
+                if let Ok((t, ok, why, certain, warp_pending)) = result {
                     if warp_pending {
                         let since = warp_fail_since.entry(t.slot).or_insert_with(Instant::now);
                         if since.elapsed() >= warp_timeout {
@@ -1541,6 +1588,10 @@ impl Manager {
         }
     }
 }
+
+const HEALTH_PASS_MIN_SECS: u64 = 180;
+const HEALTH_PROBE_MIN_SECS: u64 = 60;
+const WARP_PRUNE_LIMIT: Duration = Duration::from_secs(60);
 
 fn failed_exit_retry_due(
     status: &str,

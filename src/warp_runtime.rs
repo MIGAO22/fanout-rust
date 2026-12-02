@@ -37,6 +37,7 @@ const WARP_API_VER: &str = "v0a2317";
 const WARP_CLIENT_VERSION: &str = "2026.8.2115.0";
 const WARP_REGISTER_CONCURRENCY: usize = 2;
 const WARP_REGISTER_ATTEMPTS: usize = 5;
+const WARP_PRUNE_LIMIT: usize = 8;
 const WARP_QUEUE_CAPACITY: usize = 32;
 const WARP_AUDIT_LIMIT: usize = 256;
 pub const WARP_HANDSHAKE_BUDGET: Duration = Duration::from_secs(15);
@@ -757,87 +758,79 @@ impl WarpService {
     pub async fn prune(&self, active_slots: &std::collections::HashSet<usize>) -> Result<()> {
         let pool_enabled = self.pool_enabled().await;
         let pool = self.pool_settings().await;
-        let candidates = {
+        let snapshot = {
             let accounts = self.accounts.lock().await;
-            accounts
-                .iter()
-                .filter(|account| {
-                    if pool_enabled {
-                        (account.slot > 0 && !active_slots.contains(&account.slot))
-                            || matches!(
-                                account.state,
-                                WarpAccountState::Retiring | WarpAccountState::Failed
-                            )
-                            || (account.slot == 0
-                                && account.state == WarpAccountState::Ready
-                                && account_expired(account, pool.prewarm_ttl_secs))
-                    } else {
-                        !active_slots.contains(&account.slot)
-                    }
-                })
-                .cloned()
-                .collect::<Vec<_>>()
+            prune_targets(&accounts, pool_enabled, active_slots, pool.prewarm_ttl_secs)
         };
-        if candidates.is_empty() {
+        if snapshot.is_empty() {
             return Ok(());
         }
-        let mut slot_guards = Vec::with_capacity(candidates.len());
-        for account in &candidates {
-            let lock = self.slot_lock(account.slot).await;
-            slot_guards.push(lock.lock_owned().await);
-        }
-        let _permit = self
-            .lock
-            .acquire()
-            .await
-            .map_err(|_| anyhow::anyhow!("WARP 服务已关闭"))?;
-        let removed = {
-            let accounts = self.accounts.lock().await;
-            accounts
-                .iter()
-                .filter(|account| {
-                    candidates.iter().any(|candidate| {
-                        candidate.slot == account.slot
-                            && candidate.id == account.id
-                            && candidate.token == account.token
-                    })
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        if removed.is_empty() {
+        // 清理让位于注册：注册风暴期间拿不到并发许可就跳过本轮，绝不拖住调用方。
+        let Ok(_permit) = self.lock.clone().try_acquire_owned() else {
             return Ok(());
+        };
+        let mut slot_guards = Vec::new();
+        for slot in prune_slots(&snapshot) {
+            let lock = self.slot_lock(slot).await;
+            let Ok(guard) = lock.try_lock_owned() else {
+                // 该槽位正在注册/租赁，下一轮再清
+                return Ok(());
+            };
+            slot_guards.push(guard);
         }
+        let snapshot_ids: HashSet<(usize, String)> = snapshot
+            .iter()
+            .map(|account| (account.slot, account.id.clone()))
+            .collect();
+        let pruned: Vec<WarpAccount> = {
+            let mut accounts = self.accounts.lock().await;
+            let previous = accounts.clone();
+            let mut pruned = Vec::new();
+            accounts.retain(|account| {
+                let eligible = snapshot_ids.contains(&(account.slot, account.id.clone()))
+                    && prune_eligible(
+                        account,
+                        pool_enabled,
+                        active_slots,
+                        pool.prewarm_ttl_secs,
+                    );
+                if eligible {
+                    pruned.push(account.clone());
+                }
+                !eligible
+            });
+            if pruned.is_empty() {
+                return Ok(());
+            }
+            if let Err(error) = self.save(&accounts).await {
+                *accounts = previous;
+                return Err(error);
+            }
+            pruned
+        };
+        drop(slot_guards);
+        drop(_permit);
+        // 本地库已原子摘除；云端注销放在锁外尽力而为，失败只记日志，
+        // 单个注销失败不能再卡住整个清理流程。
         let results = futures::future::join_all(
-            removed
+            pruned
                 .iter()
                 .map(|account| unregister(&self.client, account)),
         )
         .await;
-        let mut removed_ids = HashSet::new();
-        for (account, result) in removed.iter().zip(results) {
+        for (account, result) in pruned.iter().zip(results) {
             match result {
                 Ok(()) => {
-                    removed_ids.insert((account.slot, account.id.clone(), account.token.clone()));
+                    self.record_audit(account, "prune", "ok", "inactive account removed")
+                        .await;
                 }
-                Err(error) => tracing::warn!("清理 WARP 账号 {} 失败: {error}", account.slot),
+                Err(error) => {
+                    tracing::warn!(
+                        "清理 WARP 账号 {} 失败（已从本地库移除）: {error}",
+                        account.slot
+                    );
+                }
             }
-        }
-        let mut accounts = self.accounts.lock().await;
-        let previous = accounts.clone();
-        accounts.retain(|account| {
-            !removed_ids.contains(&(account.slot, account.id.clone(), account.token.clone()))
-        });
-        if let Err(error) = self.save(&accounts).await {
-            *accounts = previous;
-            return Err(error);
-        }
-        drop(accounts);
-        for account in removed.iter().filter(|account| {
-            removed_ids.contains(&(account.slot, account.id.clone(), account.token.clone()))
-        }) {
-            self.record_audit(account, "prune", "ok", "inactive account removed")
-                .await;
         }
         Ok(())
     }
@@ -1266,6 +1259,51 @@ fn account_expired(account: &WarpAccount, ttl_secs: u64) -> bool {
                 > ttl_secs
         })
         .unwrap_or(true)
+}
+
+fn prune_eligible(
+    account: &WarpAccount,
+    pool_enabled: bool,
+    active_slots: &HashSet<usize>,
+    prewarm_ttl_secs: u64,
+) -> bool {
+    if pool_enabled {
+        (account.slot > 0 && !active_slots.contains(&account.slot))
+            || matches!(
+                account.state,
+                WarpAccountState::Retiring | WarpAccountState::Failed
+            )
+            || (account.slot == 0
+                && account.state == WarpAccountState::Ready
+                && account_expired(account, prewarm_ttl_secs))
+    } else {
+        !active_slots.contains(&account.slot)
+    }
+}
+
+fn prune_targets(
+    accounts: &[WarpAccount],
+    pool_enabled: bool,
+    active_slots: &HashSet<usize>,
+    prewarm_ttl_secs: u64,
+) -> Vec<WarpAccount> {
+    accounts
+        .iter()
+        .filter(|account| prune_eligible(account, pool_enabled, active_slots, prewarm_ttl_secs))
+        .take(WARP_PRUNE_LIMIT)
+        .cloned()
+        .collect()
+}
+
+/// 同一槽位只锁一次：tokio 的互斥锁不可重入，
+/// 多个同槽位（例如 slot 0）的待清理账号对同一把锁重复加锁会永久自锁。
+fn prune_slots(targets: &[WarpAccount]) -> Vec<usize> {
+    let mut seen = HashSet::new();
+    targets
+        .iter()
+        .map(|account| account.slot)
+        .filter(|slot| seen.insert(*slot))
+        .collect()
 }
 
 fn proc_uptime() -> i64 {

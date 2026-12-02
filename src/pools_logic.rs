@@ -32,7 +32,16 @@ pub const POOL_TRY_TIMEOUT: Duration = Duration::from_secs(4);
 pub const POOL_AFFINITY_MAX: usize = 4096;
 pub const POOL_TARGET_STATS_MAX: usize = 4096;
 pub const POOL_SWITCH_RATIO: u32 = 2;
-pub const POOL_BALANCE_SPREAD_FLOOR: Duration = Duration::from_millis(100);
+/// 负载均衡延迟带：随最优延迟等比放宽 1.5 倍，收敛在 [+30ms, +100ms]。
+pub const POOL_BALANCE_BAND_MIN: Duration = Duration::from_millis(30);
+pub const POOL_BALANCE_BAND_MAX: Duration = Duration::from_millis(100);
+/// 单个出口承载的连接上限：达到后新连接绕行，避免长连接把一条出口堆爆。
+pub const POOL_BALANCE_MEMBER_CAP: u64 = 128;
+/// 每 N 次选路抽样一个未测延迟的成员，避免新出口长期零流量。
+pub const POOL_BALANCE_UNKNOWN_EVERY: usize = 16;
+/// 亲和打破阈值：钉住的出口连接数超过组内最轻出口的 4 倍且大于 8 时迁移。
+pub const POOL_BALANCE_STICKY_RATIO: u64 = 4;
+pub const POOL_BALANCE_STICKY_MIN: u64 = 8;
 pub const POOL_EWMA_ALPHA: f64 = 0.3;
 pub const POOL_COOL_BASE: Duration = Duration::from_secs(10);
 pub const POOL_COOL_MAX: Duration = Duration::from_secs(180);
@@ -403,6 +412,10 @@ pub struct PoolMember {
     /// Zero means that no latency sample exists.
     pub latency: Duration,
     pub cooling: bool,
+    /// 当前活跃连接数（选路时从隧道实时填充，不持久化）。
+    pub connections: u64,
+    /// 当前上下行合计速率（bit/s，选路时实时填充）。
+    pub bps: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -491,8 +504,7 @@ impl PoolPolicy {
         }
 
         if mode == Some(POOL_MODE_BALANCE) {
-            let chosen = self.pick_balance(&available);
-            self.bind(target, &chosen);
+            let chosen = self.pick_balance(target, &available);
             return PoolChoice {
                 order: with_cold(&chosen),
                 concurrent: false,
@@ -511,17 +523,10 @@ impl PoolPolicy {
             self.affinity.remove(target);
         }
 
-        let chosen = if mode == Some(POOL_MODE_BALANCE) {
-            best_by_latency(&available)
-                .map(|member| member.host)
-                .unwrap_or_else(|| available[0].host.clone())
-        } else {
-            let step = self.step;
-            let index = (self.cursor / step) % available.len();
-            let host = available[index].host.clone();
-            self.cursor = self.cursor.wrapping_add(1);
-            host
-        };
+        let step = self.step;
+        let index = (self.cursor / step) % available.len();
+        let chosen = available[index].host.clone();
+        self.cursor = self.cursor.wrapping_add(1);
         self.bind(target, &chosen);
         PoolChoice {
             order: with_cold(&chosen),
@@ -529,37 +534,92 @@ impl PoolPolicy {
         }
     }
 
-    fn pick_balance(&mut self, available: &[PoolMember]) -> String {
-        let unknown: Vec<_> = available
-            .iter()
-            .filter(|member| member.latency.is_zero())
-            .cloned()
-            .collect();
-        let mut measured: Vec<_> = available
+    fn pick_balance(&mut self, target: &str, available: &[PoolMember]) -> String {
+        let measured: Vec<&PoolMember> = available
             .iter()
             .filter(|member| !member.latency.is_zero())
             .collect();
-        measured.sort_by(|a, b| a.latency.cmp(&b.latency));
-        let candidates = if !unknown.is_empty() {
-            unknown
-        } else if measured.is_empty() {
-            available.to_vec()
-        } else {
-            let best = measured[0].latency;
-            let limit = best.saturating_add(POOL_BALANCE_SPREAD_FLOOR);
-            let mut close: Vec<_> = available
-                .iter()
-                .filter(|member| !member.latency.is_zero() && member.latency <= limit)
-                .cloned()
-                .collect();
-            if close.is_empty() {
-                close.push(measured[0].clone());
+        let unknown: Vec<&PoolMember> = available
+            .iter()
+            .filter(|member| member.latency.is_zero())
+            .collect();
+        if measured.is_empty() {
+            // 全组都没有延迟样本：按负载选，别把新连接叠在同一个新出口上。
+            let host = self.least_loaded(available.iter().collect());
+            self.bind(target, &host);
+            return host;
+        }
+        let best = measured
+            .iter()
+            .map(|member| member.latency)
+            .min()
+            .unwrap();
+        let limit = balance_band(best);
+        let mut band: Vec<&PoolMember> = available
+            .iter()
+            .filter(|member| !member.latency.is_zero() && member.latency <= limit)
+            .collect();
+        if band.is_empty() {
+            band = measured.clone();
+        }
+        // 饱和的出口让路；全饱和时退回按负载挑最轻的，保持 fail-open。
+        let capped: Vec<&PoolMember> = band
+            .iter()
+            .copied()
+            .filter(|member| member.connections < POOL_BALANCE_MEMBER_CAP)
+            .collect();
+        let candidates = if capped.is_empty() { band } else { capped };
+        // 目标亲和：钉住的出口仍在候选且没有明显超载时保持不变。
+        if let Some(host) = self.affinity.get(target).cloned() {
+            if let Some(member) = candidates.iter().find(|member| member.host == host) {
+                let lightest = candidates
+                    .iter()
+                    .filter(|other| other.host != host)
+                    .map(|other| other.connections)
+                    .min()
+                    .unwrap_or(0);
+                let sticky_limit = lightest
+                    .saturating_mul(POOL_BALANCE_STICKY_RATIO)
+                    .max(POOL_BALANCE_STICKY_MIN);
+                if member.connections <= sticky_limit {
+                    return host;
+                }
             }
-            close
+            self.affinity.remove(target);
+            self.affinity_order.retain(|candidate| candidate != target);
+        }
+        // 未测成员抽样：每 N 次给一个新出口补测量的机会，其余流量走测得成员。
+        if !unknown.is_empty() && self.balance_cursor % POOL_BALANCE_UNKNOWN_EVERY == 0 {
+            let pick = (self.balance_cursor / POOL_BALANCE_UNKNOWN_EVERY) % unknown.len();
+            let host = unknown[pick].host.clone();
+            self.balance_cursor = self.balance_cursor.wrapping_add(1);
+            self.bind(target, &host);
+            return host;
+        }
+        let host = self.least_loaded(candidates);
+        self.bind(target, &host);
+        host
+    }
+
+    /// 在候选里挑负载最低的；负载打平时按延迟排序并用游标轮转，
+    /// 避免短连接场景全部钉在同一个最快出口上。
+    fn least_loaded<'a>(&mut self, candidates: Vec<&'a PoolMember>) -> String {
+        let mut sorted = candidates;
+        sorted.sort_by(|a, b| {
+            (member_load(a), a.latency, a.host.as_str())
+                .cmp(&(member_load(b), b.latency, b.host.as_str()))
+        });
+        let Some(first) = sorted.first() else {
+            return String::new();
         };
-        let index = self.balance_cursor % candidates.len();
+        let min_load = member_load(first);
+        let tied: Vec<&PoolMember> = sorted
+            .into_iter()
+            .filter(|member| member_load(member) == min_load)
+            .collect();
+        let index = self.balance_cursor % tied.len();
         self.balance_cursor = self.balance_cursor.wrapping_add(1);
-        candidates[index].host.clone()
+        tied[index].host.clone()
     }
 
     fn still_sticky(&self, member: &PoolMember, available: &[PoolMember]) -> bool {
@@ -1140,6 +1200,20 @@ pub fn put_first(members: &[PoolMember], host: &str) -> Vec<PoolMember> {
     }
     out.extend(members.iter().filter(|member| member.host != host).cloned());
     out
+}
+
+/// 选路负载分数：连接数为主、带宽为辅；1 条连接约等于 2 Mbps。
+pub fn member_load(member: &PoolMember) -> u128 {
+    u128::from(member.connections) * 2_000_000 + u128::from(member.bps)
+}
+
+/// 负载均衡延迟带：随最优延迟放宽，但收敛在 [最优+30ms, 最优+100ms]。
+pub fn balance_band(best: Duration) -> Duration {
+    let scaled = best + best / 2;
+    scaled.clamp(
+        best.saturating_add(POOL_BALANCE_BAND_MIN),
+        best.saturating_add(POOL_BALANCE_BAND_MAX),
+    )
 }
 
 /// 竞速起步顺序：有样本的按延迟升序在前，无样本的保持原顺序垫底。

@@ -145,8 +145,103 @@ fn balance_spreads_similar_latency_members_and_rejects_slow_tail() {
     let picked: Vec<_> = (0..6)
         .map(|_| first_host(&policy.pick("same-target", &members)).to_string())
         .collect();
-    assert_eq!(picked, ["a", "b", "a", "b", "a", "b"]);
+    // 自适应带宽带把 100ms 成员挡在带外，只剩 b 可选
+    assert!(picked.iter().all(|host| host == "b"));
     assert!(!picked.iter().any(|host| host == "tail"));
+}
+
+#[test]
+fn balance_band_scales_with_best_latency_within_caps() {
+    assert_eq!(
+        balance_band(Duration::from_millis(30)),
+        Duration::from_millis(60)
+    );
+    assert_eq!(
+        balance_band(Duration::from_millis(90)),
+        Duration::from_millis(135)
+    );
+    assert_eq!(
+        balance_band(Duration::from_millis(300)),
+        Duration::from_millis(400)
+    );
+}
+
+#[test]
+fn balance_rotates_within_band_across_targets_when_loads_tie() {
+    let mut policy = PoolPolicy::new(POOL_MODE_BALANCE, 1);
+    let a = up_member("a", Duration::from_millis(40));
+    let b = up_member("b", Duration::from_millis(45));
+    let tail = up_member("tail", Duration::from_secs(2));
+    let members = [a, b, tail];
+    let picked: Vec<_> = (0..4)
+        .map(|index| first_host(&policy.pick(&format!("t{index}"), &members)).to_string())
+        .collect();
+    assert_eq!(picked, ["a", "b", "a", "b"]);
+}
+
+#[test]
+fn balance_prefers_least_loaded_member_in_band() {
+    let mut policy = PoolPolicy::new(POOL_MODE_BALANCE, 1);
+    let mut a = up_member("a", Duration::from_millis(40));
+    let mut b = up_member("b", Duration::from_millis(45));
+    a.connections = 5;
+    b.connections = 1;
+    let members = [a, b];
+    assert_eq!(first_host(&policy.pick("t", &members)), "b");
+}
+
+#[test]
+fn balance_skips_saturated_members() {
+    let mut policy = PoolPolicy::new(POOL_MODE_BALANCE, 1);
+    let mut a = up_member("a", Duration::from_millis(40));
+    let mut b = up_member("b", Duration::from_millis(45));
+    a.connections = POOL_BALANCE_MEMBER_CAP;
+    b.connections = 10;
+    let members = [a, b];
+    assert_eq!(first_host(&policy.pick("t", &members)), "b");
+
+    // 全员饱和：退回负载最低者（fail-open，不拒绝新连接）
+    let mut a = up_member("a", Duration::from_millis(40));
+    let mut b = up_member("b", Duration::from_millis(45));
+    a.connections = POOL_BALANCE_MEMBER_CAP + 50;
+    b.connections = POOL_BALANCE_MEMBER_CAP;
+    let members = [a, b];
+    assert_eq!(first_host(&policy.pick("t2", &members)), "b");
+}
+
+#[test]
+fn balance_keeps_affinity_until_member_is_overloaded() {
+    let mut policy = PoolPolicy::new(POOL_MODE_BALANCE, 1);
+    let mut a = up_member("a", Duration::from_millis(40));
+    let mut b = up_member("b", Duration::from_millis(45));
+    let members = [a.clone(), b.clone()];
+    assert_eq!(first_host(&policy.pick("site", &members)), "a");
+
+    // 负载接近时保持目标亲和（即使 b 更轻也不迁移）
+    b.connections = 2;
+    let members = [a.clone(), b.clone()];
+    assert_eq!(first_host(&policy.pick("site", &members)), "a");
+
+    // a 的连接数超过组内最轻出口 4 倍且大于 8 时才打破亲和
+    a.connections = 50;
+    let members = [a.clone(), b.clone()];
+    assert_eq!(first_host(&policy.pick("site", &members)), "b");
+}
+
+#[test]
+fn balance_samples_unknown_members_at_a_limited_rate() {
+    let mut policy = PoolPolicy::new(POOL_MODE_BALANCE, 1);
+    let known = up_member("known", Duration::from_millis(80));
+    let fresh = up_member("fresh", Duration::ZERO);
+    let members = [known, fresh];
+    let mut fresh_picks = Vec::new();
+    for index in 0..(POOL_BALANCE_UNKNOWN_EVERY * 2 + 1) {
+        let host = first_host(&policy.pick(&format!("t{index}"), &members)).to_string();
+        if host == "fresh" {
+            fresh_picks.push(index);
+        }
+    }
+    assert_eq!(fresh_picks, [0, POOL_BALANCE_UNKNOWN_EVERY, POOL_BALANCE_UNKNOWN_EVERY * 2]);
 }
 
 #[test]

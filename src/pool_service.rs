@@ -303,6 +303,25 @@ impl PoolRun {
             .unwrap_or(Duration::ZERO)
     }
 
+    /// 隧道实时负载快照：活跃连接数与上下行合计速率（bit/s）。
+    fn slot_loads(&self) -> HashMap<usize, (u64, u64)> {
+        self.inner
+            .manager
+            .observability
+            .snapshots()
+            .into_iter()
+            .map(|snapshot| {
+                (
+                    snapshot.slot,
+                    (
+                        snapshot.active_connections,
+                        snapshot.up_bps.max(0.0) as u64 + snapshot.down_bps.max(0.0) as u64,
+                    ),
+                )
+            })
+            .collect()
+    }
+
     fn note_failure(&self, host: &str) {
         lock_unpoisoned(&self.runtime).note_failure(host, Utc::now());
     }
@@ -1178,7 +1197,16 @@ impl PoolService {
             }
             let mut policy_members: Vec<PoolMember> =
                 members.iter().map(|member| member.member.clone()).collect();
+            run.apply_state(&mut policy_members);
             run.apply_target_state(&target, &mut policy_members);
+            // 负载均衡需要实时连接数/带宽：从隧道观测快照填充。
+            let loads = self.slot_loads();
+            for member in &mut policy_members {
+                if let Some((connections, bps)) = loads.get(&member.slot) {
+                    member.connections = *connections;
+                    member.bps = *bps;
+                }
+            }
             let current_mode = run.current_mode();
             let mode = auto_pool_mode(&pool, &policy_members, &current_mode).to_string();
             if mode == POOL_MODE_STABLE {

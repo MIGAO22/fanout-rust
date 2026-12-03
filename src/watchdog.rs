@@ -77,13 +77,20 @@ pub async fn watchdog_loop(manager: Arc<Manager>) {
             last_seen = beats;
             last_beat_at = Instant::now();
         }
-        let interval = manager.settings().await.conn.health_interval;
-        let stale = stale_limit(interval);
-        // 首轮巡检完成前给足启动宽限（interval + stale），之后按心跳新鲜度喂狗。
-        let fresh = if beats == 0 {
-            started.elapsed() <= stale + Duration::from_secs(interval)
+        let settings = manager.settings().await;
+        let interval = settings.conn.health_interval;
+        let enabled = settings.watchdog.enabled;
+        // 开关关闭：保留纯心跳（进程活着即可），巡检停摆不触发重启。
+        let fresh = if !enabled {
+            true
         } else {
-            last_beat_at.elapsed() <= stale
+            let stale = stale_limit(interval);
+            // 首轮巡检完成前给足启动宽限（interval + stale），之后按心跳新鲜度喂狗。
+            if beats == 0 {
+                started.elapsed() <= stale + Duration::from_secs(interval)
+            } else {
+                last_beat_at.elapsed() <= stale
+            }
         };
         if fresh {
             dog.notify("WATCHDOG=1");

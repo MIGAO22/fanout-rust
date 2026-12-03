@@ -61,6 +61,8 @@ pub struct WebSettings {
     #[serde(default)]
     pub chain: ChainSettings,
     #[serde(default)]
+    pub watchdog: WatchdogSettings,
+    #[serde(default)]
     pub conn: ConnSettings,
 }
 
@@ -76,6 +78,20 @@ pub struct DnsSettings {
 pub struct ChainSettings {
     /// 双跳出口：出口流量先到第二个节点再落地，拆开"身份"与"目的地"。
     pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchdogSettings {
+    /// 进程级看门狗：健康巡检停摆时停止向 systemd 喂狗，触发强杀重启。
+    /// 关闭后仍保持纯心跳（进程活着就行），不会因巡检停摆被重启。
+    pub enabled: bool,
+}
+
+impl Default for WatchdogSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 fn default_port() -> u16 {

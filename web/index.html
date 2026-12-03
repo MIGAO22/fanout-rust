@@ -1259,6 +1259,18 @@ html[data-theme="dark"] .scr{background:rgba(0,0,0,.62)}
               <div class="hint" id="cliWarpNote" hidden style="white-space:pre-wrap"></div>
             </div>
           </section>
+
+          <section class="set-card">
+            <div class="h">
+              <svg viewBox="0 0 24 24"><path d="M2 12h4l2 6 4-12 2 6h8"/></svg>
+              <h3>进程级看门狗</h3>
+            </div>
+            <div class="b">
+              <label class="sw"><input type="checkbox" id="setWatchdogEnabled"><span class="track"></span>
+                <span>健康巡检停摆自动重启</span></label>
+              <div class="hint">开启后 fanout 每轮健康巡检完成才向 systemd 喂狗；巡检停摆超过宽限（默认 90 秒）后由 systemd 强杀重启（WatchdogSec=30，<code>Restart=always</code>）。关闭时保留纯心跳（进程活着即可），巡检停摆不会触发重启。仅在 systemd 部署、且服务单元带 WatchdogSec 时生效；开关改动 10 秒内生效。</div>
+            </div>
+          </section>
         </div>
 
         <div style="display:flex;flex-direction:column;gap:var(--sp-4)">

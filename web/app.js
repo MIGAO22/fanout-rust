@@ -2078,6 +2078,7 @@ async function loadSettingsPage(){
     setV('#setNodeQuarantine', c.node_quarantine_secs ?? DEF.node_quarantine_secs);
     $('#setMetricsToken').value = '';
     $('#setChainEnabled').checked = !!s.chain_enabled;
+    $('#setWatchdogEnabled').checked = s.watchdog_enabled !== false;
     const wp = s.warp_pool || {};
     $('#setWarpPoolEnabled').checked = !!wp.enabled;
     $('#setWarpPrewarm').checked = !!wp.prewarm;
@@ -2524,6 +2525,7 @@ $('#setSave').onclick = async e => {
     rotate_after_failures: getV('#setWarpPoolRotate', 3),
   };
   body.chain_enabled = $('#setChainEnabled').checked;
+  body.watchdog_enabled = $('#setWatchdogEnabled').checked;
   const metricsToken = $('#setMetricsToken').value.trim();
   if(metricsToken) body.metrics_token = metricsToken;
 

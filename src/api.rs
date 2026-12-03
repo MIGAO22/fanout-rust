@@ -800,6 +800,7 @@ pub struct SettingsReq {
     pub conn: Option<ConnSettings>,
     pub warp_pool: Option<WarpPoolSettings>,
     pub chain_enabled: Option<bool>,
+    pub watchdog_enabled: Option<bool>,
     pub metrics_token: Option<String>,
 }
 
@@ -848,6 +849,9 @@ pub async fn settings(
             .is_some_and(|chain| chain != old.chain.enabled);
         if let Some(chain) = req.chain_enabled {
             next.chain.enabled = chain;
+        }
+        if let Some(watchdog) = req.watchdog_enabled {
+            next.watchdog.enabled = watchdog;
         }
         if let Some(token) = req.metrics_token {
             let token = token.trim().to_string();
@@ -901,6 +905,7 @@ pub async fn settings(
         "conn": s.conn,
         "warp_pool": s.warp().pool,
         "chain_enabled": s.chain.enabled,
+        "watchdog_enabled": s.watchdog.enabled,
         "metrics_token_set": s.metrics_token.as_deref().is_some_and(|token| !token.is_empty()),
         "restarting": restarting,
         "version": env!("CARGO_PKG_VERSION")

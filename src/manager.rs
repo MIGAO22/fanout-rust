@@ -1017,7 +1017,20 @@ impl Manager {
                 None
             };
             let started = Instant::now();
-            match t.runtime.start_chain(&node, hop2.as_ref()).await {
+            let start_result = match t.runtime.start_chain(&node, hop2.as_ref()).await {
+                Ok(ip) => Ok(ip),
+                // 双跳失败自动回退单跳：隐私增强不能以牺牲可用性为代价。
+                Err(error) if hop2.is_some() => {
+                    tracing::warn!(
+                        "隧道 {} 双跳失败，回退单跳（{}）: {error}",
+                        t.slot,
+                        node.hostname
+                    );
+                    t.runtime.start(&node).await
+                }
+                Err(error) => Err(error),
+            };
+            match start_result {
                 Ok(ip) => {
                     if generation != t.generation() || !self.active(t).await {
                         return (false, last);

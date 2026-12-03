@@ -13,10 +13,10 @@ use crate::{
         assess_pool_fill, auto_pool_mode, canonical_pool_mode, country_fill_plan,
         country_is_preferred, creation_room, fill_avoid, fill_candidates, fill_completion_note,
         fill_failure_reason, fill_slot, host_in_pool, load_pool_store, order_race_members,
-        parse_pool_seq, pool_reuse_pick, pool_view, retire_slot, target_key, PoolFillState,
-        PoolMember, PoolRuntimeState, StableLease, POOL_FILL_INTERVAL, POOL_FILL_SLOT_FLOOR,
-        POOL_FILL_WAIT_UP, POOL_MODE_BALANCE, POOL_MODE_ROUND_ROBIN, POOL_MODE_SINGLE,
-        POOL_MODE_STABLE, POOL_PROBE_INTERVAL, POOL_PROBE_TARGET, POOL_RACE_STAGGER,
+        parse_pool_seq, pool_reuse_pick, pool_view, probe_target_at, retire_slot, target_key,
+        udp_probe_at, PoolFillState, PoolMember, PoolRuntimeState, StableLease, POOL_FILL_INTERVAL,
+        POOL_FILL_SLOT_FLOOR, POOL_FILL_WAIT_UP, POOL_MODE_BALANCE, POOL_MODE_ROUND_ROBIN,
+        POOL_MODE_SINGLE, POOL_MODE_STABLE, POOL_PROBE_INTERVAL, POOL_RACE_STAGGER,
         POOL_RACE_WIDTH, POOL_STABLE_SHED_THRESHOLD, POOL_STABLE_UDP_RETEST, POOL_TRY_TIMEOUT,
     },
     socks5::{serve_socks, DialGuard, DialNetwork, DialSocket, SocksDialer},
@@ -44,6 +44,26 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+
+/// 探针目标轮换游标：每次探针取下一个目标，分散单目标被特殊路由误判的风险。
+static PROBE_TARGET_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+fn next_probe_index() -> usize {
+    PROBE_TARGET_CURSOR.fetch_add(1, Ordering::Relaxed)
+}
+
+fn dns_query(id: u16, name: &str) -> Vec<u8> {
+    let mut query = Vec::with_capacity(32);
+    query.extend_from_slice(&id.to_be_bytes());
+    query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0);
+    query.extend_from_slice(&[0, 1, 0, 1]);
+    query
+}
 
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const RAND_PORT_MIN: u16 = 20_000;
@@ -940,7 +960,7 @@ impl PoolService {
         let started = Instant::now();
         let socket = timeout(
             POOL_TRY_TIMEOUT,
-            dialer.dial(DialNetwork::Tcp, POOL_PROBE_TARGET),
+            dialer.dial(DialNetwork::Tcp, probe_target_at(next_probe_index())),
         )
         .await
         .map_err(|_| anyhow!("稳定预检 TCP 拨号超时"))??;
@@ -953,9 +973,10 @@ impl PoolService {
             .dialer
             .as_ref()
             .ok_or_else(|| anyhow!("成员没有可用拨号器"))?;
+        let (server, qname) = udp_probe_at(next_probe_index());
         let socket = timeout(
             POOL_TRY_TIMEOUT,
-            dialer.dial(DialNetwork::Udp, "1.1.1.1:53"),
+            dialer.dial(DialNetwork::Udp, &format!("{server}:53")),
         )
         .await
         .map_err(|_| anyhow!("稳定预检 UDP 拨号超时"))??;
@@ -963,13 +984,7 @@ impl PoolService {
             anyhow::bail!("稳定预检 UDP 返回了错误 socket 类型");
         };
         let id = rand::random::<u16>();
-        let mut query = Vec::with_capacity(29);
-        query.extend_from_slice(&id.to_be_bytes());
-        query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
-        query.extend_from_slice(&[
-            3, b'o', b'n', b'e', 3, b'o', b'n', b'e', 3, b'o', b'n', b'e', 3, b'o', b'n', b'e', 0,
-        ]);
-        query.extend_from_slice(&[0, 1, 0, 1]);
+        let query = dns_query(id, qname);
         socket.send(&query).await?;
         let mut response = [0_u8; 512];
         let len = timeout(Duration::from_secs(2), socket.recv(&mut response))
@@ -1594,12 +1609,13 @@ impl PoolService {
                         }
                     } else {
                         let started = Instant::now();
+                        let probe_target = probe_target_at(next_probe_index());
                         let attempt = tokio::select! {
                             biased;
                             _ = shutdown.cancelled() => None,
                             result = timeout(
                                 POOL_TRY_TIMEOUT,
-                                dialer.dial(DialNetwork::Tcp, POOL_PROBE_TARGET),
+                                dialer.dial(DialNetwork::Tcp, probe_target),
                             ) => Some(result),
                         };
                         if let Some(result) = attempt {

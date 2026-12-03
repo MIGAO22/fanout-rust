@@ -1575,3 +1575,11 @@ fn stable_sheds_new_targets_when_active_is_overloaded() {
     assert_eq!(state.status(&members, now).active, "a");
     state.release_lease(&lease);
 }
+
+#[test]
+fn probe_sources_rotate_through_every_target() {
+    let tcp: HashSet<&str> = (0..POOL_PROBE_TARGETS.len()).map(probe_target_at).collect();
+    assert_eq!(tcp.len(), POOL_PROBE_TARGETS.len());
+    let udp: HashSet<(&str, &str)> = (0..POOL_UDP_PROBES.len()).map(udp_probe_at).collect();
+    assert_eq!(udp.len(), POOL_UDP_PROBES.len());
+}

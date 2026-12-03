@@ -47,7 +47,18 @@ pub const POOL_COOL_BASE: Duration = Duration::from_secs(10);
 pub const POOL_COOL_MAX: Duration = Duration::from_secs(180);
 pub const POOL_PROBE_INTERVAL: Duration = Duration::from_secs(20);
 pub const POOL_PROBE_STALE: Duration = Duration::from_secs(120);
-pub const POOL_PROBE_TARGET: &str = "1.1.1.1:443";
+/// 探针多源轮换：避免单一目标被出口的特殊路由影响判定。
+pub const POOL_PROBE_TARGETS: &[&str] = &["1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443"];
+pub const POOL_UDP_PROBES: &[(&str, &str)] =
+    &[("1.1.1.1", "one.one.one.one"), ("8.8.8.8", "dns.google")];
+
+pub fn probe_target_at(index: usize) -> &'static str {
+    POOL_PROBE_TARGETS[index % POOL_PROBE_TARGETS.len()]
+}
+
+pub fn udp_probe_at(index: usize) -> (&'static str, &'static str) {
+    POOL_UDP_PROBES[index % POOL_UDP_PROBES.len()]
+}
 /// 并发出口最多同时冲刺的出口数。
 pub const POOL_RACE_WIDTH: usize = 3;
 /// 并发出口两枪之间的错峰间隔。

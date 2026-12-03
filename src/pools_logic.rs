@@ -761,9 +761,10 @@ struct StableMemberHealth {
     retry_at: Option<Instant>,
     udp_failures: u32,
     udp_skip_until: Option<Instant>,
-    /// 实测吞吐 EWMA（kbps）；0 表示未知。`bw_seeded` 表示当前值只是先验。
+    /// 实测吞吐 EWMA（kbps）；0 表示未知。`bw_measured` 表示收到过真实样本。
     throughput_kbps: u64,
     bw_seeded: bool,
+    bw_measured: bool,
     bw_at: Option<Instant>,
 }
 
@@ -781,6 +782,7 @@ impl Default for StableMemberHealth {
             udp_skip_until: None,
             throughput_kbps: 0,
             bw_seeded: false,
+            bw_measured: false,
             bw_at: None,
         }
     }
@@ -1133,7 +1135,7 @@ impl StableState {
             return;
         }
         let health = self.health.entry(host.to_string()).or_default();
-        if health.throughput_kbps == 0 || !health.bw_seeded {
+        if !health.bw_measured {
             health.throughput_kbps = kbps;
         } else {
             let previous = health.throughput_kbps as f64;
@@ -1142,6 +1144,7 @@ impl StableState {
             health.throughput_kbps = next.max(0.0) as u64;
         }
         health.bw_seeded = true;
+        health.bw_measured = true;
         health.bw_at = Some(now);
     }
 

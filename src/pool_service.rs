@@ -9,7 +9,6 @@ use crate::{
     models::{Pool, PoolStore, PoolView, SocksCred, TunnelState},
     nodes::{new_socks_cred, node_supports_aead, validate_cred},
     panel_native::egress_tag,
-    process::output_command,
     pools_logic::{
         assess_pool_fill, auto_pool_mode, canonical_pool_mode, country_fill_plan,
         country_is_preferred, creation_room, fill_avoid, fill_candidates, fill_completion_note,
@@ -21,6 +20,7 @@ use crate::{
         POOL_RACE_WIDTH, POOL_STABLE_BW_SAMPLE_KB, POOL_STABLE_SHED_THRESHOLD,
         POOL_STABLE_UDP_RETEST, POOL_TRY_TIMEOUT,
     },
+    process::output_command,
     socks5::{serve_socks, DialGuard, DialNetwork, DialSocket, SocksDialer},
 };
 use anyhow::{anyhow, bail, Context, Result};

@@ -78,6 +78,7 @@ fn stale_samples_make_link_unknown() {
     pick.observe("fresh", SteadySample::success(90.0), now);
 
     let later = now + Duration::from_secs(31);
+    pick.observe("fresh", SteadySample::success(90.0), later);
     assert_eq!(pick.state("stale", later), LinkState::Unknown);
     let order = pick.pick(&[member("stale"), member("fresh")], later).order;
     assert_eq!(picked(&order), vec!["fresh"]);

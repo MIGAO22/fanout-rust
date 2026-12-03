@@ -891,6 +891,10 @@ function poolRow(p){
     ? '<div class="hint" style="margin:-2px 0 8px">' + esc(p.fill_note) + '</div>'
     : '';
 
+  // 模式描述单独占一行：它可能很长（如离群检测），挤在标题行会把名称/标签截断。
+  const descLine = p.mode_desc
+    ? '<div class="none" style="margin:-5px 0 7px;line-height:1.5">' + esc(p.mode_desc) + '</div>'
+    : '';
   return '<div class="poolblk">'
     + '<div class="orow">'
     + '<span class="orb ' + st + '" title="' + (p.running ? '监听中' : '未监听') + '"></span>'
@@ -898,9 +902,8 @@ function poolRow(p){
     +   ' <span class="pt">' + esc(p.mode_label) + '</span>'
     +   ' <span class="pt">' + p.up + '/' + p.total + ' 可用</span>'
     +   fillTag + countryTag + autoTag + stableTag + '</span>'
-    + '<span class="spacer"></span>'
-    + '<span class="none">' + esc(p.mode_desc || '') + '</span>'
     + '</div>'
+    + descLine
     + '<div class="chips" style="margin:0 0 8px">' + mem + '</div>'
     + fillNote
     + '<div class="chips" style="margin:0 0 10px">' + ibs + '</div>'

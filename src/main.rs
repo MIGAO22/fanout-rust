@@ -33,6 +33,7 @@ mod tunnel_runtime;
 mod util;
 mod warp_logic;
 mod warp_runtime;
+mod watchdog;
 mod web;
 
 use anyhow::Result;
@@ -196,6 +197,10 @@ async fn main() -> Result<()> {
     let health_pools = pools.clone();
     tokio::spawn(async move {
         health_manager.health_loop(health_warp, health_pools).await;
+    });
+    let watchdog_manager = manager.clone();
+    tokio::spawn(async move {
+        watchdog::watchdog_loop(watchdog_manager).await;
     });
     let session_manager = manager.clone();
     tokio::spawn(async move {

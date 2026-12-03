@@ -73,6 +73,10 @@ PanelManager
 - `systemd` 或 OpenRC。
 - 3x-ui 模式需要本机已安装并可访问 3x-ui；native 模式需要 Xray 二进制。
 
+### 进程级看门狗
+
+systemd 部署时单元内置 `WatchdogSec=30`：fanout 每轮健康巡检完成才向 `NOTIFY_SOCKET` 喂 `WATCHDOG=1`。控制环停摆超过宽限（默认 90 秒）后停止喂狗，systemd 会强杀并重启进程（`Restart=always`，`StartLimitIntervalSec=300/Burst=10` 防重启风暴）——即便进程“假活”不退出，也能被独立监督者拉活。OpenRC 下无此机制，靠 init 自带守护。
+
 Ubuntu / Debian 常见依赖：
 
 ```bash

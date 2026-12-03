@@ -2,13 +2,19 @@
 Description=fanout-rust - VPN Gate 出口扇出网关
 After=network-online.target
 Wants=network-online.target
+# 防重启风暴：5 分钟内最多自动拉起 10 次。
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
+# 进程级看门狗：fanout 每轮健康巡检成功才喂狗；巡检停摆超过宽限后停止喂狗，
+# systemd 在 WatchdogSec 到期后强杀并重启进程（机器级兜底，不依赖进程自身健康）。
+WatchdogSec=30
 # 端口由 /var/lib/fanout/settings.json 决定（界面和 f 菜单都改它）。
 # 这里不写 -web，否则改完端口一重启就被拽回旧值。
 ExecStart=/usr/local/bin/fanout-rust -dir /var/lib/fanout
-Restart=on-failure
+Restart=always
 RestartSec=5
 LimitNOFILE=65536:524288
 # 退出时给足时间清理 netns 与 openvpn 子进程

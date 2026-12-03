@@ -266,6 +266,8 @@ pub struct Manager {
     allocate: Arc<Mutex<()>>,
     leases: Arc<StdMutex<HashMap<(usize, u64), TunnelLeaseState>>>,
     closing: Arc<AtomicBool>,
+    /// 健康巡检心跳：每完成一轮 +1，进程级看门狗据此判断控制环是否还活着。
+    health_beats: Arc<AtomicU64>,
     panel: std::sync::OnceLock<Arc<dyn Panel>>,
 }
 
@@ -292,8 +294,13 @@ impl Manager {
             allocate: Arc::new(Mutex::new(())),
             leases: Arc::new(StdMutex::new(HashMap::new())),
             closing: Arc::new(AtomicBool::new(false)),
+            health_beats: Arc::new(AtomicU64::new(0)),
             panel: std::sync::OnceLock::new(),
         })
+    }
+
+    pub fn health_beats(&self) -> u64 {
+        self.health_beats.load(Ordering::Acquire)
     }
 
     pub fn set_panel(&self, panel: Arc<dyn Panel>) {
@@ -1409,6 +1416,8 @@ impl Manager {
                     budget.as_secs()
                 );
             }
+            // 无论本轮成功还是超时都算“控制环仍在前进”，供进程级看门狗判断。
+            self.health_beats.fetch_add(1, Ordering::Release);
         }
     }
 

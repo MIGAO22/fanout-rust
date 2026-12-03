@@ -305,6 +305,10 @@ html[data-theme="dark"] select.inp{background-image:url("data:image/svg+xml;char
 .seg button.on{background:var(--surface);color:var(--text);font-weight:600;box-shadow:var(--sh-1)}
 .seg button .c{font-size:11px;color:var(--text-3);font-weight:600}
 .seg button.on .c{color:var(--accent)}
+.seg.wrap{display:grid;grid-template-columns:repeat(auto-fit,minmax(136px,1fr));gap:6px;
+  padding:6px;width:100%;box-sizing:border-box}
+.seg.wrap button{height:auto;min-height:34px;padding:6px 10px;justify-content:center;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-radius:var(--r-sm)}
 
 /* ============================================================
    KPI
@@ -1641,11 +1645,11 @@ html[data-theme="dark"] .scr{background:rgba(0,0,0,.62)}
 
       <div class="grp">
         <div class="gl">选路策略</div>
-        <div class="seg" id="pomode"></div>
+        <div class="seg wrap" id="pomode"></div>
         <div class="hint" id="podesc"></div>
         <label class="sw" style="margin-top:var(--sp-3)"><input type="checkbox" id="poauto"><span class="track"></span>
           <span>自动调整策略</span></label>
-        <div class="hint">根据成员延迟差、冷却比例和样本量在传统四种策略间自动选择，并保留当前策略作为防抖偏好；显式选择「稳定模式」时不会被自动策略覆盖。</div>
+        <div class="hint">根据成员延迟差、冷却比例和样本量在传统四种策略间自动选择，并保留当前策略作为防抖偏好；显式选择「稳定模式」或「稳态择优」时不会被自动策略覆盖。</div>
       </div>
 
       <div class="field" id="postepwrap"><label>轮询步长（每隔几个新目标换一条出口）</label>

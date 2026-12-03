@@ -610,7 +610,6 @@ async fn hedged_race_widens_after_the_stagger_and_closes_the_slow_loser() {
     assert!(fast_released.load(std::sync::atomic::Ordering::SeqCst));
 }
 
-
 #[tokio::test]
 async fn dialing_with_no_resolved_tunnel_fails_closed() {
     let dir = tempfile::tempdir().unwrap();

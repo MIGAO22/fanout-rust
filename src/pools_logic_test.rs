@@ -241,7 +241,14 @@ fn balance_samples_unknown_members_at_a_limited_rate() {
             fresh_picks.push(index);
         }
     }
-    assert_eq!(fresh_picks, [0, POOL_BALANCE_UNKNOWN_EVERY, POOL_BALANCE_UNKNOWN_EVERY * 2]);
+    assert_eq!(
+        fresh_picks,
+        [
+            0,
+            POOL_BALANCE_UNKNOWN_EVERY,
+            POOL_BALANCE_UNKNOWN_EVERY * 2
+        ]
+    );
 }
 
 #[test]

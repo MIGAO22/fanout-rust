@@ -12,8 +12,8 @@ use crate::{
     pools_logic::{
         assess_pool_fill, auto_pool_mode, canonical_pool_mode, country_fill_plan,
         country_is_preferred, creation_room, fill_avoid, fill_candidates, fill_completion_note,
-        fill_failure_reason, fill_slot, host_in_pool, load_pool_store, parse_pool_seq,
-        order_race_members, pool_reuse_pick, pool_view, retire_slot, target_key, PoolFillState,
+        fill_failure_reason, fill_slot, host_in_pool, load_pool_store, order_race_members,
+        parse_pool_seq, pool_reuse_pick, pool_view, retire_slot, target_key, PoolFillState,
         PoolMember, PoolRuntimeState, StableLease, POOL_FILL_INTERVAL, POOL_FILL_SLOT_FLOOR,
         POOL_FILL_WAIT_UP, POOL_MODE_BALANCE, POOL_MODE_ROUND_ROBIN, POOL_MODE_SINGLE,
         POOL_MODE_STABLE, POOL_PROBE_INTERVAL, POOL_PROBE_TARGET, POOL_RACE_STAGGER,
@@ -303,7 +303,6 @@ impl PoolRun {
             .unwrap_or(Duration::ZERO)
     }
 
-
     fn note_failure(&self, host: &str) {
         lock_unpoisoned(&self.runtime).note_failure(host, Utc::now());
     }
@@ -355,7 +354,9 @@ impl PoolRun {
     }
 
     fn stable_finish_probe_infra(&self, host: &str) {
-        lock_unpoisoned(&self.runtime).stable.finish_probe_infra(host);
+        lock_unpoisoned(&self.runtime)
+            .stable
+            .finish_probe_infra(host);
     }
 
     fn stable_udp_probe_allowed(&self, host: &str) -> bool {
@@ -374,13 +375,19 @@ impl PoolRun {
         lock_unpoisoned(&self.runtime).stable.note_udp_success(host);
     }
 
-    fn stable_acquire_shed_lease(&self, target: &str, members: &[PoolMember]) -> Option<StableLease> {
+    fn stable_acquire_shed_lease(
+        &self,
+        target: &str,
+        members: &[PoolMember],
+    ) -> Option<StableLease> {
         if self.closing.load(Ordering::Acquire) {
             return None;
         }
-        lock_unpoisoned(&self.runtime)
-            .stable
-            .acquire_shed_lease(target, members, POOL_STABLE_SHED_THRESHOLD)
+        lock_unpoisoned(&self.runtime).stable.acquire_shed_lease(
+            target,
+            members,
+            POOL_STABLE_SHED_THRESHOLD,
+        )
     }
 
     fn stable_no_active(&self) -> bool {
@@ -1002,10 +1009,7 @@ impl PoolService {
         if !self.member_current(member).await {
             anyhow::bail!("预检期间成员身份已变化");
         }
-        Ok(LightProbeOutcome {
-            latency: tcp,
-            udp,
-        })
+        Ok(LightProbeOutcome { latency: tcp, udp })
     }
 
     async fn stable_strong_verify(
@@ -1102,8 +1106,7 @@ impl PoolService {
             run.stable_reconcile(&policy_members);
             // 过载让路：active 太忙时新目标临时租给最轻的合格备选，不改变 active。
             let shed = run.stable_acquire_shed_lease(target, &policy_members);
-            if let Some(lease) =
-                shed.or_else(|| run.stable_acquire_lease(target, &policy_members))
+            if let Some(lease) = shed.or_else(|| run.stable_acquire_lease(target, &policy_members))
             {
                 (lease.host.clone(), lease)
             } else {
@@ -1482,9 +1485,7 @@ impl PoolService {
                                                         POOL_STABLE_UDP_RETEST.as_secs()
                                                     );
                                                 }
-                                                debug!(
-                                                    "稳定模式备选 {host} UDP 预检失败: {error}"
-                                                );
+                                                debug!("稳定模式备选 {host} UDP 预检失败: {error}");
                                                 lock_unpoisoned(&runtime).stable.finish_probe(
                                                     &host,
                                                     false,
@@ -1497,71 +1498,77 @@ impl PoolService {
                                         if !udp_ok {
                                             // UDP 失败已按预检失败计入，本轮不再晋升。
                                         } else {
-                                        lock_unpoisoned(&runtime).note_success(
-                                            &host,
-                                            latency,
-                                            Utc::now(),
-                                        );
-                                        lock_unpoisoned(&runtime).stable.finish_probe(
-                                            &host,
-                                            true,
-                                            latency,
-                                            Instant::now(),
-                                        );
-                                        if run_for_probe.stable_no_active() {
-                                            // 组内当前没有 active：连续轻预检通过即可先晋升一个。
-                                            // 这里必须先于强验证分支执行——强验证在 WARP 抖动时
-                                            // 可能连续失败并把成功次数清零，从而让恢复永远轮不到。
-                                            service
-                                                .stable_promote_verified(
-                                                    &run_for_probe,
-                                                    &member,
-                                                    &probe_members,
-                                                    membership_epoch,
-                                                )
-                                                .await;
-                                        } else if run_for_probe.stable_strong_due(&host) {
-                                            let epoch = run_for_probe.membership_epoch();
-                                            match service
-                                                .stable_strong_verify(
-                                                    &run_for_probe,
-                                                    &member,
-                                                    epoch,
-                                                )
-                                                .await
-                                            {
-                                                Ok(()) => {
-                                                    lock_unpoisoned(&runtime).stable.mark_verified(
-                                                        &host,
-                                                        latency,
-                                                        Instant::now(),
-                                                    );
-                                                    service
-                                                        .stable_promote_verified(
-                                                            &run_for_probe,
-                                                            &member,
-                                                            &probe_members,
-                                                            membership_epoch,
-                                                        )
-                                                        .await;
-                                                }
-                                                Err(error) => {
-                                                    debug!("稳定模式强预检 {host} 失败: {error}");
-                                                    if stable_infra_error(&error) {
+                                            lock_unpoisoned(&runtime).note_success(
+                                                &host,
+                                                latency,
+                                                Utc::now(),
+                                            );
+                                            lock_unpoisoned(&runtime).stable.finish_probe(
+                                                &host,
+                                                true,
+                                                latency,
+                                                Instant::now(),
+                                            );
+                                            if run_for_probe.stable_no_active() {
+                                                // 组内当前没有 active：连续轻预检通过即可先晋升一个。
+                                                // 这里必须先于强验证分支执行——强验证在 WARP 抖动时
+                                                // 可能连续失败并把成功次数清零，从而让恢复永远轮不到。
+                                                service
+                                                    .stable_promote_verified(
+                                                        &run_for_probe,
+                                                        &member,
+                                                        &probe_members,
+                                                        membership_epoch,
+                                                    )
+                                                    .await;
+                                            } else if run_for_probe.stable_strong_due(&host) {
+                                                let epoch = run_for_probe.membership_epoch();
+                                                match service
+                                                    .stable_strong_verify(
+                                                        &run_for_probe,
+                                                        &member,
+                                                        epoch,
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(()) => {
                                                         lock_unpoisoned(&runtime)
                                                             .stable
-                                                            .finish_probe_infra(&host);
-                                                    } else {
-                                                        lock_unpoisoned(&runtime).stable.finish_probe(
-                                                            &host,
-                                                            false,
-                                                            Duration::ZERO,
-                                                            Instant::now(),
+                                                            .mark_verified(
+                                                                &host,
+                                                                latency,
+                                                                Instant::now(),
+                                                            );
+                                                        service
+                                                            .stable_promote_verified(
+                                                                &run_for_probe,
+                                                                &member,
+                                                                &probe_members,
+                                                                membership_epoch,
+                                                            )
+                                                            .await;
+                                                    }
+                                                    Err(error) => {
+                                                        debug!(
+                                                            "稳定模式强预检 {host} 失败: {error}"
                                                         );
+                                                        if stable_infra_error(&error) {
+                                                            lock_unpoisoned(&runtime)
+                                                                .stable
+                                                                .finish_probe_infra(&host);
+                                                        } else {
+                                                            lock_unpoisoned(&runtime)
+                                                                .stable
+                                                                .finish_probe(
+                                                                    &host,
+                                                                    false,
+                                                                    Duration::ZERO,
+                                                                    Instant::now(),
+                                                                );
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
                                         }
                                     }
                                     Err(error) => {
@@ -1569,9 +1576,9 @@ impl PoolService {
                                             debug!(
                                                 "稳定模式备选 {host} 预检设施故障（不记出口失败）: {error}"
                                             );
-                                            lock_unpoisoned(&runtime).stable.finish_probe_infra(
-                                                &host,
-                                            );
+                                            lock_unpoisoned(&runtime)
+                                                .stable
+                                                .finish_probe_infra(&host);
                                         } else {
                                             debug!("稳定模式备选 {host} 预检失败: {error}");
                                             lock_unpoisoned(&runtime).stable.finish_probe(

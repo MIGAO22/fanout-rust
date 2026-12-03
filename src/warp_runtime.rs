@@ -788,12 +788,7 @@ impl WarpService {
             let mut pruned = Vec::new();
             accounts.retain(|account| {
                 let eligible = snapshot_ids.contains(&(account.slot, account.id.clone()))
-                    && prune_eligible(
-                        account,
-                        pool_enabled,
-                        active_slots,
-                        pool.prewarm_ttl_secs,
-                    );
+                    && prune_eligible(account, pool_enabled, active_slots, pool.prewarm_ttl_secs);
                 if eligible {
                     pruned.push(account.clone());
                 }

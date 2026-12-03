@@ -559,11 +559,7 @@ impl PoolPolicy {
             self.bind(target, &host);
             return host;
         }
-        let best = measured
-            .iter()
-            .map(|member| member.latency)
-            .min()
-            .unwrap();
+        let best = measured.iter().map(|member| member.latency).min().unwrap();
         let limit = balance_band(best);
         let mut band: Vec<&PoolMember> = available
             .iter()
@@ -616,8 +612,11 @@ impl PoolPolicy {
     fn least_loaded<'a>(&mut self, candidates: Vec<&'a PoolMember>) -> String {
         let mut sorted = candidates;
         sorted.sort_by(|a, b| {
-            (member_load(a), a.latency, a.host.as_str())
-                .cmp(&(member_load(b), b.latency, b.host.as_str()))
+            (member_load(a), a.latency, a.host.as_str()).cmp(&(
+                member_load(b),
+                b.latency,
+                b.host.as_str(),
+            ))
         });
         let Some(first) = sorted.first() else {
             return String::new();
@@ -953,7 +952,8 @@ impl StableState {
             }
             self.affinity_order.push_back(target.to_string());
         }
-        self.affinity.insert(target.to_string(), picked.host.clone());
+        self.affinity
+            .insert(target.to_string(), picked.host.clone());
         *self.leases.entry(picked.host.clone()).or_default() += 1;
         Some(StableLease {
             host: picked.host.clone(),

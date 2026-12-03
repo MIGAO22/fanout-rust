@@ -4,7 +4,9 @@
 //! `stale_limit` 后停止喂狗，systemd 在 WatchdogSec 到期后强杀并重启进程。
 //! 不在 systemd 下运行时（没有 NOTIFY_SOCKET）本模块完全静默。
 
-use std::os::unix::net::{SocketAddr, SocketAddrExt, UnixDatagram};
+#[cfg(target_os = "linux")]
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,7 +38,15 @@ impl Watchdog {
         };
         let raw = raw.to_string_lossy();
         let target = if let Some(name) = raw.strip_prefix('@') {
-            SocketAddr::from_abstract_name(name.as_bytes()).ok()
+            #[cfg(target_os = "linux")]
+            {
+                SocketAddr::from_abstract_name(name.as_bytes()).ok()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = name;
+                None
+            }
         } else {
             SocketAddr::from_pathname(PathBuf::from(raw.as_ref())).ok()
         };

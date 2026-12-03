@@ -32,6 +32,7 @@ pub const POOL_OUTLIER_DECAY_SUCCESSES: u32 = 5;
 // stored JSON, while treating them as the Go policies during selection.
 pub const POOL_MODE_LATENCY: &str = "latency";
 pub const POOL_MODE_RACE: &str = "race";
+pub const POOL_MODE_STEADY: &str = "steadypick";
 pub const GO_POOL_MODES: &[&str] = &[
     POOL_MODE_SINGLE,
     POOL_MODE_ROUND_ROBIN,
@@ -122,6 +123,7 @@ pub fn canonical_pool_mode(mode: &str) -> Option<&'static str> {
         POOL_MODE_CONCURRENT | POOL_MODE_RACE => Some(POOL_MODE_CONCURRENT),
         POOL_MODE_STABLE => Some(POOL_MODE_STABLE),
         POOL_MODE_OUTLIER => Some(POOL_MODE_OUTLIER),
+        POOL_MODE_STEADY => Some(POOL_MODE_STEADY),
         _ => None,
     }
 }
@@ -174,6 +176,7 @@ impl Pool {
             self.name = format!("出口组 {}", self.id);
         }
         self.name = self.name.trim().to_string();
+        self.steady = self.steady.clone().normalized();
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -375,6 +378,7 @@ struct StoredPool {
     preferred_countries: Option<Vec<String>>,
     strict_country: Option<bool>,
     auto_strategy: Option<bool>,
+    steady: Option<crate::steady_pick::SteadyConfig>,
 }
 
 #[derive(Default, Deserialize)]
@@ -415,6 +419,7 @@ impl From<StoredPool> for Pool {
             preferred_countries: stored.preferred_countries.unwrap_or_default(),
             strict_country: stored.strict_country.unwrap_or(false),
             auto_strategy: stored.auto_strategy.unwrap_or(false),
+            steady: stored.steady.unwrap_or_default(),
         };
         pool.normalize();
         pool
@@ -529,7 +534,7 @@ impl PoolPolicy {
         };
         let mode = canonical_pool_mode(&self.mode);
 
-        if mode == Some(POOL_MODE_STABLE) {
+        if mode == Some(POOL_MODE_STABLE) || mode == Some(POOL_MODE_STEADY) {
             return PoolChoice::default();
         }
         if mode == Some(POOL_MODE_CONCURRENT) {
@@ -1625,6 +1630,7 @@ pub struct PoolRuntimeState {
     pub policy: PoolPolicy,
     pub stats: HashMap<String, MemberStat>,
     pub stable: StableState,
+    pub steady: crate::steady_pick::SteadyPick,
     target_stats: HashMap<(String, String), Duration>,
     outlier: HashMap<String, OutlierHealth>,
 }
@@ -1694,20 +1700,38 @@ impl OutlierHealth {
 
 impl PoolRuntimeState {
     pub fn new(mode: &str, step: usize) -> Self {
+        Self::with_steady(mode, step, crate::steady_pick::SteadyConfig::default())
+    }
+
+    pub fn with_steady(
+        mode: &str,
+        step: usize,
+        steady: crate::steady_pick::SteadyConfig,
+    ) -> Self {
         Self {
             policy: PoolPolicy::new(mode, step),
             stats: HashMap::new(),
             stable: StableState::default(),
+            steady: crate::steady_pick::SteadyPick::new(steady),
             target_stats: HashMap::new(),
             outlier: HashMap::new(),
         }
     }
 
+    pub fn set_steady_config(&mut self, config: crate::steady_pick::SteadyConfig) {
+        self.steady.reconfigure(config);
+    }
+
     pub fn reconfigure(&mut self, mode: &str, step: usize) {
         let entering_stable = mode == POOL_MODE_STABLE && self.policy.mode != POOL_MODE_STABLE;
+        let entering_steady = mode == POOL_MODE_STEADY && self.policy.mode != POOL_MODE_STEADY;
         self.policy.reconfigure(mode, step);
         if mode != POOL_MODE_STABLE || entering_stable {
             self.stable.reset();
+        }
+        if entering_steady {
+            let config = self.steady.config().clone();
+            self.steady = crate::steady_pick::SteadyPick::new(config);
         }
     }
 
@@ -1720,6 +1744,12 @@ impl PoolRuntimeState {
             .entry(host.to_string())
             .or_default()
             .record_ok(now);
+        let rtt_ms = sample.as_secs_f64() * 1000.0;
+        self.steady.observe(
+            host,
+            crate::steady_pick::SteadySample::success(rtt_ms),
+            std::time::Instant::now(),
+        );
     }
 
     pub fn note_target_success(
@@ -1751,6 +1781,10 @@ impl PoolRuntimeState {
     }
 
     pub fn note_failure(&mut self, host: &str, now: DateTime<Utc>) {
+        self.note_failure_timed(host, true, now);
+    }
+
+    pub fn note_failure_timed(&mut self, host: &str, timeout: bool, now: DateTime<Utc>) {
         self.stats
             .entry(host.to_string())
             .or_default()
@@ -1759,8 +1793,32 @@ impl PoolRuntimeState {
             .entry(host.to_string())
             .or_default()
             .record_fail(now);
+        self.steady.observe(
+            host,
+            crate::steady_pick::SteadySample::failure(timeout),
+            std::time::Instant::now(),
+        );
         self.target_stats.retain(|(_, tracked), _| tracked != host);
         self.policy.forget_member(host);
+    }
+
+    /// SteadyPick 的选择结果转成出口组标准返回：首选优先，其余按分数顺延。
+    pub fn steady_pick(&mut self, members: &[PoolMember]) -> PoolChoice {
+        let choice = self.steady.pick(members, std::time::Instant::now());
+        let order = choice
+            .order
+            .iter()
+            .filter_map(|host| member_of(members, host))
+            .cloned()
+            .collect();
+        PoolChoice {
+            order,
+            concurrent: false,
+        }
+    }
+
+    pub fn steady_dispatch(&mut self, host: &str) {
+        self.steady.on_dispatch(host);
     }
 
     pub fn apply_state(&self, members: &mut [PoolMember], now: DateTime<Utc>) {
@@ -1817,6 +1875,7 @@ impl PoolRuntimeState {
                 | Some(POOL_MODE_BALANCE)
                 | Some(POOL_MODE_STABLE)
                 | Some(POOL_MODE_OUTLIER)
+                | Some(POOL_MODE_STEADY)
         ) || !member.up
             || member.namespace.is_empty()
         {
@@ -1860,6 +1919,9 @@ pub fn pool_member_view(member: &PoolMember, aead: bool, stable_role: &str) -> P
 pub fn auto_pool_mode(pool: &Pool, members: &[PoolMember], current: &str) -> &'static str {
     if pool.mode == POOL_MODE_STABLE || pool.mode == POOL_MODE_OUTLIER {
         return canonical_pool_mode(&pool.mode).unwrap_or(POOL_MODE_SINGLE);
+    }
+    if pool.mode == POOL_MODE_STEADY {
+        return POOL_MODE_STEADY;
     }
     if !pool.auto_strategy {
         return canonical_pool_mode(&pool.mode).unwrap_or(POOL_MODE_SINGLE);
@@ -1977,6 +2039,7 @@ pub fn pool_view(
         stable_switch_from: stable_status.switch_from,
         stable_switch_to: stable_status.switch_to,
         stable_rollback: stable_status.rollback,
+        steady: pool.steady.clone(),
     }
 }
 

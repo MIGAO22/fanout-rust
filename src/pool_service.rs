@@ -234,9 +234,10 @@ impl PoolRun {
             stable_switch: AsyncMutex::new(()),
             route_switch: Arc::new(AsyncMutex::new(())),
             closing: AtomicBool::new(false),
-            runtime: Arc::new(StdMutex::new(PoolRuntimeState::new(
+            runtime: Arc::new(StdMutex::new(PoolRuntimeState::with_steady(
                 &pool.mode,
                 pool.rr_step,
+                pool.steady.clone(),
             ))),
             connections: Arc::new(Semaphore::new(POOL_MAX_CONNECTIONS)),
             udp_cursor: AtomicUsize::new(0),
@@ -273,7 +274,17 @@ impl PoolRun {
         if runtime.policy.mode != mode {
             runtime.reconfigure(mode, step);
         }
-        let mut choice = runtime.policy.pick(target, members);
+        let steady = canonical_pool_mode(mode) == Some(POOL_MODE_STEADY);
+        let mut choice = if steady {
+            runtime.steady_pick(members)
+        } else {
+            runtime.policy.pick(target, members)
+        };
+        if steady {
+            if let Some(first) = choice.order.first() {
+                runtime.steady_dispatch(&first.host);
+            }
+        }
         if !allow_race && choice.concurrent {
             choice.concurrent = false;
             if !choice.order.is_empty() {
@@ -331,6 +342,14 @@ impl PoolRun {
 
     fn note_failure(&self, host: &str) {
         lock_unpoisoned(&self.runtime).note_failure(host, Utc::now());
+    }
+
+    fn note_failure_timed(&self, host: &str, timeout: bool) {
+        lock_unpoisoned(&self.runtime).note_failure_timed(host, timeout, Utc::now());
+    }
+
+    fn set_steady_config(&self, config: &crate::steady_pick::SteadyConfig) {
+        lock_unpoisoned(&self.runtime).set_steady_config(config.clone());
     }
 
     fn stable_reconcile(&self, members: &[PoolMember]) {

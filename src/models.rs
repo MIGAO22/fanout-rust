@@ -197,6 +197,8 @@ pub struct PoolView {
     pub stable_switch_to: String,
     #[serde(default)]
     pub stable_rollback: bool,
+    #[serde(default)]
+    pub steady: crate::steady_pick::SteadyConfig,
 }
 
 impl PoolView {
@@ -437,6 +439,8 @@ pub struct Pool {
     pub strict_country: bool,
     #[serde(default)]
     pub auto_strategy: bool,
+    #[serde(default)]
+    pub steady: crate::steady_pick::SteadyConfig,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -452,6 +456,7 @@ pub const POOL_MODES: &[&str] = &[
     "race",
     "stable",
     "outlier",
+    "steadypick",
 ];
 pub const POOL_DEFAULT_RR_STEP: usize = 5;
 pub const POOL_MAX_HOSTS: usize = 32;
@@ -465,6 +470,7 @@ pub fn pool_mode_label(mode: &str) -> &'static str {
         "race" => "并发出口",
         "stable" => "稳定模式",
         "outlier" => "Envoy 式离群检测",
+        "steadypick" => "稳态择优",
         _ => "",
     }
 }
@@ -477,6 +483,7 @@ pub fn pool_mode_desc(mode: &str) -> &'static str {
         "race" => "先发最快出口，未出结果再错峰加宽（最多 3 路），谁先通用谁",
         "stable" => "咬住当前出口，备选持续预检；切换前强验证，通过后原子切换，已有连接不中断",
         "outlier" => "连续失败 3 次或窗口成功率 <50% 的出口按 30 秒起指数退避驱逐（上限 5 分钟、最多一半）；健康不足 25% 时全体放开，新连接走未驱逐里延迟最低的一条",
+        "steadypick" => "P95 质量分 + PID 权重双随机择优，滞环判状态、断路器隔离故障，带并发配额与驱逐保底",
         _ => "",
     }
 }

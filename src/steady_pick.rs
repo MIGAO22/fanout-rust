@@ -1021,7 +1021,8 @@ fn tune_weight(link: &mut Link, cfg: &SteadyConfig, state: LinkState) -> Option<
     let before = link.weight;
     link.weight = (before + step).clamp(cfg.weight_floor, cfg.weight_ceiling);
     let moved = link.weight - before;
-    if moved.abs() >= cfg.weight_max_step * 0.5 - f64::EPSILON {
+    // 只有整步级变动才进审计，半步升权不刷日志。
+    if moved.abs() >= cfg.weight_max_step - f64::EPSILON {
         Some((format!("{before:.4}"), format!("{:.4}", link.weight)))
     } else {
         None

@@ -278,7 +278,8 @@ fn audit_events_record_transitions_and_stay_bounded() {
     let mut pick = SteadyPick::new(cfg);
     let now = Instant::now();
 
-    feed(&mut pick, "a", 4, SteadySample::success(100.0), now);
+    // 整步降权（0.05）才进入审计，半步升权不刷日志。
+    feed(&mut pick, "a", 4, SteadySample::success(850.0), now);
     assert!(pick
         .events()
         .iter()

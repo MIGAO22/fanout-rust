@@ -1740,12 +1740,14 @@ impl PoolRuntimeState {
             .entry(host.to_string())
             .or_default()
             .record_ok(now);
-        let rtt_ms = sample.as_secs_f64() * 1000.0;
-        self.steady.observe(
-            host,
-            crate::steady_pick::SteadySample::success(rtt_ms),
-            std::time::Instant::now(),
-        );
+        if canonical_pool_mode(&self.policy.mode) == Some(POOL_MODE_STEADY) {
+            let rtt_ms = sample.as_secs_f64() * 1000.0;
+            self.steady.observe(
+                host,
+                crate::steady_pick::SteadySample::success(rtt_ms),
+                std::time::Instant::now(),
+            );
+        }
     }
 
     pub fn note_target_success(
@@ -1789,11 +1791,13 @@ impl PoolRuntimeState {
             .entry(host.to_string())
             .or_default()
             .record_fail(now);
-        self.steady.observe(
-            host,
-            crate::steady_pick::SteadySample::failure(timeout),
-            std::time::Instant::now(),
-        );
+        if canonical_pool_mode(&self.policy.mode) == Some(POOL_MODE_STEADY) {
+            self.steady.observe(
+                host,
+                crate::steady_pick::SteadySample::failure(timeout),
+                std::time::Instant::now(),
+            );
+        }
         self.target_stats.retain(|(_, tracked), _| tracked != host);
         self.policy.forget_member(host);
     }

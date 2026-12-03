@@ -873,11 +873,16 @@ pub async fn settings(
         }
         state.warp.refresh_pool().await;
         if chain_changed {
-            // 双跳开关改变链路结构，逐条重连让新配置生效。
-            for t in state.manager.tunnels().await {
-                let old_host = t.host().await;
-                state.manager.reconnect(t, old_host).await;
-            }
+            // 双跳开关改变链路结构：错峰重连（每 4 秒一条），
+            // 避免一次把全部隧道同时打进双跳连接风暴。
+            let manager = state.manager.clone();
+            tokio::spawn(async move {
+                for t in manager.tunnels().await {
+                    let old_host = t.host().await;
+                    manager.reconnect(t, old_host).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                }
+            });
         }
         if restarting {
             tokio::spawn(async {

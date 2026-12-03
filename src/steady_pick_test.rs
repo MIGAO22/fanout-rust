@@ -195,7 +195,7 @@ fn pid_weight_rises_slowly_falls_quickly_and_stays_bounded() {
     assert!(risen > 1.0);
     assert!(risen <= 1.0 + cfg.weight_max_step * WEIGHT_UP_FACTOR * 4.0 + 1e-9);
 
-    let mut faller = SteadyPick::new(cfg);
+    let mut faller = SteadyPick::new(cfg.clone());
     feed(&mut faller, "a", 4, SteadySample::success(850.0), now);
     let fallen = faller.weight("a");
     assert!(1.0 - fallen >= cfg.weight_max_step * 4.0 - 1e-9);

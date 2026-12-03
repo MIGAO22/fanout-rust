@@ -15,6 +15,19 @@ pub const POOL_MODE_ROUND_ROBIN: &str = "roundrobin";
 pub const POOL_MODE_BALANCE: &str = "balance";
 pub const POOL_MODE_CONCURRENT: &str = "concurrent";
 pub const POOL_MODE_STABLE: &str = "stable";
+pub const POOL_MODE_OUTLIER: &str = "outlier";
+/// Envoy 式离群检测：连续失败 3 次或窗口成功率 <50% 触发驱逐，
+/// 驱逐时长 30s 起按次数倍增、上限 5 分钟；最多驱逐一半成员；
+/// 健康成员不足一半时 panic 全放（全不驱逐）。
+pub const POOL_OUTLIER_CONSECUTIVE: u32 = 3;
+pub const POOL_OUTLIER_WINDOW: usize = 20;
+pub const POOL_OUTLIER_MIN_SAMPLES: usize = 5;
+pub const POOL_OUTLIER_SR_MIN: f64 = 0.5;
+pub const POOL_OUTLIER_BASE_EJECT: Duration = Duration::from_secs(30);
+pub const POOL_OUTLIER_MAX_EJECT: Duration = Duration::from_secs(300);
+pub const POOL_OUTLIER_MAX_EJECT_PERCENT: u64 = 50;
+pub const POOL_OUTLIER_PANIC_PERCENT: u64 = 50;
+pub const POOL_OUTLIER_DECAY_SUCCESSES: u32 = 5;
 // The Rust UI already uses these two spellings. Accept them without rewriting
 // stored JSON, while treating them as the Go policies during selection.
 pub const POOL_MODE_LATENCY: &str = "latency";
@@ -108,6 +121,7 @@ pub fn canonical_pool_mode(mode: &str) -> Option<&'static str> {
         POOL_MODE_BALANCE | POOL_MODE_LATENCY => Some(POOL_MODE_BALANCE),
         POOL_MODE_CONCURRENT | POOL_MODE_RACE => Some(POOL_MODE_CONCURRENT),
         POOL_MODE_STABLE => Some(POOL_MODE_STABLE),
+        POOL_MODE_OUTLIER => Some(POOL_MODE_OUTLIER),
         _ => None,
     }
 }
@@ -449,6 +463,8 @@ pub struct PoolMember {
     pub connections: u64,
     /// 当前上下行合计速率（bit/s，选路时实时填充）。
     pub bps: u64,
+    /// Envoy 式离群检测：当前是否处于驱逐期（选路时实时填充）。
+    pub ejected: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -520,6 +536,33 @@ impl PoolPolicy {
             return PoolChoice {
                 order: available.clone(),
                 concurrent: true,
+            };
+        }
+        if mode == Some(POOL_MODE_OUTLIER) {
+            // 未驱逐成员按延迟优先，驱逐成员垫底（全被驱逐时仍可用最轻的）。
+            let mut healthy: Vec<PoolMember> = available
+                .iter()
+                .filter(|member| !member.ejected)
+                .cloned()
+                .collect();
+            let mut parked: Vec<PoolMember> = available
+                .iter()
+                .filter(|member| member.ejected)
+                .cloned()
+                .collect();
+            let by_latency = |a: &PoolMember, b: &PoolMember| {
+                (a.latency.is_zero(), a.latency, a.host.as_str()).cmp(&(
+                    b.latency.is_zero(),
+                    b.latency,
+                    b.host.as_str(),
+                ))
+            };
+            healthy.sort_by(by_latency);
+            parked.sort_by(by_latency);
+            healthy.extend(parked);
+            return PoolChoice {
+                order: healthy,
+                concurrent: false,
             };
         }
         if mode == Some(POOL_MODE_SINGLE) {
@@ -1583,6 +1626,70 @@ pub struct PoolRuntimeState {
     pub stats: HashMap<String, MemberStat>,
     pub stable: StableState,
     target_stats: HashMap<(String, String), Duration>,
+    outlier: HashMap<String, OutlierHealth>,
+}
+
+/// Envoy 式离群检测的成员健康：窗口成功率 + 连续失败 + 指数退避驱逐。
+#[derive(Clone, Debug, Default)]
+pub struct OutlierHealth {
+    outcomes: VecDeque<bool>,
+    consecutive_failures: u32,
+    consecutive_successes: u32,
+    times_ejected: u32,
+    ejected_until: Option<DateTime<Utc>>,
+}
+
+impl OutlierHealth {
+    fn push_outcome(&mut self, ok: bool) {
+        if self.outcomes.len() >= POOL_OUTLIER_WINDOW {
+            self.outcomes.pop_front();
+        }
+        self.outcomes.push_back(ok);
+    }
+
+    fn success_rate_bad(&self) -> bool {
+        if self.outcomes.len() < POOL_OUTLIER_MIN_SAMPLES {
+            return false;
+        }
+        let successes = self.outcomes.iter().filter(|ok| **ok).count();
+        (successes as f64) < self.outcomes.len() as f64 * POOL_OUTLIER_SR_MIN
+    }
+
+    fn eject(&mut self, now: DateTime<Utc>) {
+        self.times_ejected = self.times_ejected.saturating_add(1);
+        let factor = 1_u32 << self.times_ejected.saturating_sub(1).min(4);
+        let duration = POOL_OUTLIER_BASE_EJECT
+            .saturating_mul(factor)
+            .min(POOL_OUTLIER_MAX_EJECT);
+        self.ejected_until = Some(now + ChronoDuration::from_std(duration).unwrap());
+        self.consecutive_failures = 0;
+        self.outcomes.clear();
+    }
+
+    fn record_ok(&mut self, now: DateTime<Utc>) {
+        self.consecutive_failures = 0;
+        self.consecutive_successes = self.consecutive_successes.saturating_add(1);
+        if self.consecutive_successes >= POOL_OUTLIER_DECAY_SUCCESSES {
+            // 持续健康一段时间后，下一次驱逐的退避减半恢复。
+            self.times_ejected = self.times_ejected.saturating_sub(1);
+            self.consecutive_successes = 0;
+        }
+        self.push_outcome(true);
+        let _ = now;
+    }
+
+    fn record_fail(&mut self, now: DateTime<Utc>) {
+        self.consecutive_successes = 0;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.push_outcome(false);
+        if self.consecutive_failures >= POOL_OUTLIER_CONSECUTIVE || self.success_rate_bad() {
+            self.eject(now);
+        }
+    }
+
+    fn is_ejected(&self, now: DateTime<Utc>) -> bool {
+        self.ejected_until.is_some_and(|until| now < until)
+    }
 }
 
 impl PoolRuntimeState {
@@ -1592,6 +1699,7 @@ impl PoolRuntimeState {
             stats: HashMap::new(),
             stable: StableState::default(),
             target_stats: HashMap::new(),
+            outlier: HashMap::new(),
         }
     }
 
@@ -1608,6 +1716,10 @@ impl PoolRuntimeState {
             .entry(host.to_string())
             .or_default()
             .note_ok(sample, now);
+        self.outlier
+            .entry(host.to_string())
+            .or_default()
+            .record_ok(now);
     }
 
     pub fn note_target_success(
@@ -1643,12 +1755,16 @@ impl PoolRuntimeState {
             .entry(host.to_string())
             .or_default()
             .note_fail(now);
+        self.outlier
+            .entry(host.to_string())
+            .or_default()
+            .record_fail(now);
         self.target_stats.retain(|(_, tracked), _| tracked != host);
         self.policy.forget_member(host);
     }
 
     pub fn apply_state(&self, members: &mut [PoolMember], now: DateTime<Utc>) {
-        for member in members {
+        for member in members.iter_mut() {
             if let Some(stat) = self.stats.get(&member.host) {
                 member.latency = stat.latency;
                 member.cooling = stat.is_cooling(now);
@@ -1656,6 +1772,40 @@ impl PoolRuntimeState {
                 member.latency = Duration::ZERO;
                 member.cooling = false;
             }
+        }
+        // Envoy 式驱逐状态：上限裁剪 + panic 全放。
+        let total = members.len();
+        if total == 0 {
+            return;
+        }
+        let mut ejected: Vec<(String, DateTime<Utc>)> = members
+            .iter()
+            .filter_map(|member| {
+                self.outlier
+                    .get(&member.host)
+                    .and_then(|health| health.ejected_until)
+                    .filter(|until| *until > now)
+                    .map(|until| (member.host.clone(), until))
+            })
+            .collect();
+        let healthy = total.saturating_sub(ejected.len());
+        let panic = (healthy as u64) * 100 < (total as u64) * POOL_OUTLIER_PANIC_PERCENT;
+        if panic {
+            for member in members.iter_mut() {
+                member.ejected = false;
+            }
+            return;
+        }
+        let max_eject = ((total as u64) * POOL_OUTLIER_MAX_EJECT_PERCENT / 100) as usize;
+        // 超出上限时保留惩罚最重的（剩余驱逐时间最长的）。
+        ejected.sort_by(|a, b| b.1.cmp(&a.1));
+        let allowed: HashSet<String> = ejected
+            .into_iter()
+            .take(max_eject)
+            .map(|(host, _)| host)
+            .collect();
+        for member in members.iter_mut() {
+            member.ejected = allowed.contains(&member.host);
         }
     }
 
@@ -1666,6 +1816,7 @@ impl PoolRuntimeState {
                 | Some(POOL_MODE_ROUND_ROBIN)
                 | Some(POOL_MODE_BALANCE)
                 | Some(POOL_MODE_STABLE)
+                | Some(POOL_MODE_OUTLIER)
         ) || !member.up
             || member.namespace.is_empty()
         {
@@ -1707,8 +1858,8 @@ pub fn pool_member_view(member: &PoolMember, aead: bool, stable_role: &str) -> P
 /// Projects a pool and resolved member snapshots into the existing UI model.
 /// Panel inbounds can be attached to the returned view by the integration.
 pub fn auto_pool_mode(pool: &Pool, members: &[PoolMember], current: &str) -> &'static str {
-    if pool.mode == POOL_MODE_STABLE {
-        return POOL_MODE_STABLE;
+    if pool.mode == POOL_MODE_STABLE || pool.mode == POOL_MODE_OUTLIER {
+        return canonical_pool_mode(&pool.mode).unwrap_or(POOL_MODE_SINGLE);
     }
     if !pool.auto_strategy {
         return canonical_pool_mode(&pool.mode).unwrap_or(POOL_MODE_SINGLE);

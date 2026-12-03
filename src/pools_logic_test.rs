@@ -1715,3 +1715,106 @@ fn stable_active_probes_stay_frequent_after_strong_verification() {
     assert!(!state.probe_due("b", now + Duration::from_secs(21)));
     assert!(state.probe_due("b", now + Duration::from_secs(121)));
 }
+
+#[test]
+fn outlier_ejects_after_consecutive_failures_with_doubling_backoff() {
+    let now = test_now();
+    let mut health = OutlierHealth::default();
+    for _ in 0..POOL_OUTLIER_CONSECUTIVE {
+        health.record_fail(now);
+    }
+    assert!(health.is_ejected(now + ChronoDuration::seconds(1)));
+    // 基础驱逐 30 秒
+    assert!(!health.is_ejected(now + ChronoDuration::seconds(31)));
+    // 再次触发：退避翻倍到 60 秒
+    let later = now + ChronoDuration::seconds(40);
+    for _ in 0..POOL_OUTLIER_CONSECUTIVE {
+        health.record_fail(later);
+    }
+    assert!(health.is_ejected(later + ChronoDuration::seconds(59)));
+    assert!(!health.is_ejected(later + ChronoDuration::seconds(61)));
+}
+
+#[test]
+fn outlier_ejects_on_low_window_success_rate() {
+    let now = test_now();
+    let mut health = OutlierHealth::default();
+    // F F S F F：没有连续 3 次失败，但窗口成功率 40% < 50%
+    for ok in [false, false, true, false, false] {
+        if ok {
+            health.record_ok(now);
+        } else {
+            health.record_fail(now);
+        }
+    }
+    assert!(health.is_ejected(now + ChronoDuration::seconds(1)));
+}
+
+#[test]
+fn outlier_apply_state_enforces_cap_and_panic() {
+    let now = test_now();
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let mut runtime = PoolRuntimeState::new(POOL_MODE_OUTLIER, 5);
+    for host in ["a", "b", "c", "d"] {
+        for _ in 0..POOL_OUTLIER_CONSECUTIVE {
+            runtime.note_failure(host, now);
+        }
+    }
+    let mut members: Vec<PoolMember> = names
+        .iter()
+        .map(|host| up_member(host, Duration::ZERO))
+        .collect();
+    runtime.apply_state(&mut members, now);
+    let ejected = members.iter().filter(|member| member.ejected).count();
+    assert_eq!(ejected, 3, "驱逐上限是成员的一半");
+
+    // panic：3 成员驱逐 2 个后健康不足一半，全体放开
+    let mut runtime = PoolRuntimeState::new(POOL_MODE_OUTLIER, 5);
+    for host in ["a", "b"] {
+        for _ in 0..POOL_OUTLIER_CONSECUTIVE {
+            runtime.note_failure(host, now);
+        }
+    }
+    let mut members: Vec<PoolMember> = ["a", "b", "c"]
+        .iter()
+        .map(|host| up_member(host, Duration::ZERO))
+        .collect();
+    runtime.apply_state(&mut members, now);
+    assert!(members.iter().all(|member| !member.ejected));
+}
+
+#[test]
+fn outlier_pick_prefers_healthy_by_latency_then_ejected() {
+    let mut policy = PoolPolicy::new(POOL_MODE_OUTLIER, 5);
+    let mut a = up_member("a", Duration::from_millis(90));
+    let mut b = up_member("b", Duration::from_millis(40));
+    let mut c = up_member("c", Duration::from_millis(10));
+    c.ejected = true;
+    let choice = policy.pick("t", &[a.clone(), b.clone(), c.clone()]);
+    let order: Vec<&str> = choice
+        .order
+        .iter()
+        .map(|member| member.host.as_str())
+        .collect();
+    assert_eq!(order, ["b", "a", "c"]);
+    assert!(!choice.concurrent);
+    // 全员被驱逐也要 fail-open 选最轻的
+    a.ejected = true;
+    b.ejected = true;
+    let choice = policy.pick("t", &[a, b, c]);
+    assert_eq!(first_host(&choice), "c");
+}
+
+#[test]
+fn outlier_mode_meta_is_exposed() {
+    assert!(crate::models::POOL_MODES.contains(&POOL_MODE_OUTLIER));
+    assert_eq!(
+        models::pool_mode_label(POOL_MODE_OUTLIER),
+        "Envoy 式离群检测"
+    );
+    assert!(!models::pool_mode_desc(POOL_MODE_OUTLIER).is_empty());
+    assert_eq!(
+        canonical_pool_mode(POOL_MODE_OUTLIER),
+        Some(POOL_MODE_OUTLIER)
+    );
+}

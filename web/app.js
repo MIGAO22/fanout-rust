@@ -871,7 +871,7 @@ function poolRow(p){
     : '';
   const autoTag = p.auto_strategy
     ? ' <span class="badge acc" title="根据实时质量自动调整策略">自动 → '
-      + esc(({single:'单一',roundrobin:'轮询',latency:'均衡',race:'并发',stable:'稳定'}[p.effective_mode] || p.effective_mode || '—')) + '</span>'
+      + esc(({single:'单一',roundrobin:'轮询',latency:'均衡',race:'并发',stable:'稳定',outlier:'离群'}[p.effective_mode] || p.effective_mode || '—')) + '</span>'
     : '';
   const stableText = p.stable_phase === 'preflight'
     ? '预检 ' + (p.stable_preflight || '备选')

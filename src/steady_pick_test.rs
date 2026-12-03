@@ -206,10 +206,12 @@ fn pid_weight_rises_slowly_falls_quickly_and_stays_bounded() {
         cfg.target_score = 100.0;
         cfg
     });
-    feed(&mut floored, "a", 20, SteadySample::success(850.0), now);
-    assert!((floored.weight("a") - 0.2).abs() < 1e-9);
+    // 质量分足够低时 PID 目标落到权重下限以下，权重被 floor 挡住而不是清零。
+    feed(&mut floored, "a", 20, SteadySample::success(1400.0), now);
+    let weight = floored.weight("a");
+    assert!((weight - 0.2).abs() < 1e-9, "weight={weight}");
     assert!(floored.quality("a") > 0.0);
-    assert_eq!(floored.state("a", now), LinkState::Degraded);
+    assert_eq!(floored.state("a", now), LinkState::Unhealthy);
 }
 
 #[test]
@@ -263,8 +265,9 @@ fn adaptive_limit_shrinks_under_congestion_and_recovers_when_calm() {
         .any(|event| event.kind == "concurrency_change"));
 
     let shrunk = pick.limit("a");
-    feed(&mut pick, "a", 2, SteadySample::success(100.0), now);
-    assert!(pick.limit("a") > shrunk);
+    // P95 窗口要等旧的 900ms 样本滚出窗口，恢复才会开始。
+    feed(&mut pick, "a", 16, SteadySample::success(100.0), now);
+    assert!(pick.limit("a") > shrunk, "limit={}", pick.limit("a"));
 }
 
 #[test]

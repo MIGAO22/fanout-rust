@@ -253,7 +253,10 @@ impl SteadyConfig {
         self.max_ejection_percent = self.max_ejection_percent.clamp(0.0, 100.0);
         self.min_available = self.min_available.clamp(1, 32);
         self.adaptive.initial_limit = self.adaptive.initial_limit.clamp(1.0, 512.0);
-        self.adaptive.min_limit = self.adaptive.min_limit.clamp(1.0, self.adaptive.initial_limit);
+        self.adaptive.min_limit = self
+            .adaptive
+            .min_limit
+            .clamp(1.0, self.adaptive.initial_limit);
         self.adaptive.max_limit = self
             .adaptive
             .max_limit
@@ -341,7 +344,7 @@ impl Default for Smoothed {
 enum Breaker {
     Closed { failures: u32 },
     Open { until: Instant, ejections: u32 },
-    HalfOpen { remaining: u32 },
+    HalfOpen { remaining: u32, ejections: u32 },
 }
 
 impl Default for Breaker {
@@ -362,6 +365,7 @@ struct Link {
     pid_prev_error: f64,
     limit: f64,
     inflight: u32,
+    active: u32,
     congestion_streak: u32,
     calm_streak: u32,
 }
@@ -379,9 +383,14 @@ impl Link {
             pid_prev_error: 0.0,
             limit,
             inflight: 0,
+            active: 0,
             congestion_streak: 0,
             calm_streak: 0,
         }
+    }
+
+    fn queue(&self) -> u32 {
+        self.inflight.max(self.active)
     }
 
     fn breaker_open(&self) -> bool {
@@ -389,10 +398,11 @@ impl Link {
     }
 
     fn advance(&mut self, cfg: &SteadyConfig, now: Instant) -> bool {
-        if let Breaker::Open { until, .. } = self.breaker {
-            if now >= until {
+        if let Breaker::Open { until, ejections } = &self.breaker {
+            if now >= *until {
                 self.breaker = Breaker::HalfOpen {
                     remaining: cfg.breaker.half_open_probes,
+                    ejections: *ejections,
                 };
                 return true;
             }
@@ -414,7 +424,7 @@ impl Link {
             rtt,
             self.smoothed.success,
             self.smoothed.timeout,
-            self.inflight,
+            self.queue(),
             &cfg.fault,
         ) {
             LinkState::Unhealthy
@@ -423,7 +433,7 @@ impl Link {
             rtt,
             self.smoothed.success,
             self.smoothed.timeout,
-            self.inflight,
+            self.queue(),
             &cfg.health,
         ) {
             LinkState::Degraded
@@ -440,11 +450,15 @@ impl Link {
             cfg.fault.success_rate,
             cfg.health.success_rate.max(0.999),
         );
-        let ratio = (self.inflight as f64 / self.limit.max(1.0)).clamp(0.0, 1.0);
+        let ratio = (self.queue() as f64 / self.limit.max(1.0)).clamp(0.0, 1.0);
         let load = 100.0 * (1.0 - ratio);
         let weights = &cfg.score_weights;
         let score = latency * weights.p95 + success * weights.success + load * weights.load;
-        let score = if state == LinkState::Unknown { 0.0 } else { score };
+        let score = if state == LinkState::Unknown {
+            0.0
+        } else {
+            score
+        };
         score.clamp(0.0, 100.0)
     }
 
@@ -568,10 +582,12 @@ struct LinkInfo {
     half_open: bool,
     half_remaining: u32,
     score: f64,
-    inflight: u32,
+    queue: u32,
     limit: f64,
+    cooling: bool,
 }
 
+#[derive(Clone, Debug)]
 pub struct SteadyPick {
     cfg: SteadyConfig,
     links: HashMap<String, Link>,
@@ -624,7 +640,9 @@ impl SteadyPick {
             let link = self.link_mut(host);
             link.inflight = link.inflight.saturating_sub(1);
             link.window.push_back(Obs {
-                rtt: sample.rtt_ms.filter(|value| value.is_finite() && *value > 0.0),
+                rtt: sample
+                    .rtt_ms
+                    .filter(|value| value.is_finite() && *value > 0.0),
                 ok: sample.ok,
                 timeout: sample.timeout,
             });
@@ -634,37 +652,57 @@ impl SteadyPick {
             link.last_sample = Some(now);
 
             let (p95, ok_rate, timeout_rate) = summarize(&link.window);
-            smooth(&mut link.smoothed, p95, ok_rate, timeout_rate, cfg.ewma_alpha);
+            smooth(
+                &mut link.smoothed,
+                p95,
+                ok_rate,
+                timeout_rate,
+                cfg.ewma_alpha,
+            );
 
-            match &mut link.breaker {
+            let previous = link.breaker.clone();
+            let mut breaker = previous.clone();
+            let mut just_closed = false;
+            match &previous {
                 Breaker::Closed { failures } => {
                     if sample.ok {
-                        *failures = 0;
+                        breaker = Breaker::Closed { failures: 0 };
                     } else {
-                        *failures += 1;
-                        if *failures >= cfg.breaker.consecutive_failures {
+                        let failures = failures.saturating_add(1);
+                        if failures >= cfg.breaker.consecutive_failures {
                             let (old, new) = open_breaker(&cfg, now, 1);
-                            link.breaker = Breaker::Open {
+                            breaker = Breaker::Open {
                                 until: now + Duration::from_secs(breaker_backoff(&cfg, 1)),
                                 ejections: 1,
                             };
                             events.push(("breaker_open", old, new));
+                        } else {
+                            breaker = Breaker::Closed { failures };
                         }
                     }
                 }
-                Breaker::HalfOpen { remaining } => {
+                Breaker::HalfOpen {
+                    remaining,
+                    ejections,
+                } => {
                     if sample.ok {
-                        *remaining = remaining.saturating_sub(1);
-                        if *remaining == 0 {
-                            link.breaker = Breaker::Closed { failures: 0 };
+                        let remaining = remaining.saturating_sub(1);
+                        if remaining == 0 {
+                            breaker = Breaker::Closed { failures: 0 };
+                            just_closed = true;
                             events.push(("breaker_closed", "half_open".into(), "closed".into()));
+                        } else {
+                            breaker = Breaker::HalfOpen {
+                                remaining,
+                                ejections: *ejections,
+                            };
                         }
                     } else {
-                        let ejections = breaker_ejections(&link.breaker) + 1;
-                        let (old, new) = open_breaker(&cfg, now, ejections);
-                        link.breaker = Breaker::Open {
-                            until: now + Duration::from_secs(breaker_backoff(&cfg, ejections)),
-                            ejections,
+                        let next = ejections.saturating_add(1);
+                        let (old, new) = open_breaker(&cfg, now, next);
+                        breaker = Breaker::Open {
+                            until: now + Duration::from_secs(breaker_backoff(&cfg, next)),
+                            ejections: next,
                         };
                         events.push(("breaker_open", old, new));
                     }
@@ -673,18 +711,27 @@ impl SteadyPick {
             }
 
             let state = link.classify(&cfg, now);
-            if state == LinkState::Unhealthy {
-                if let Breaker::Closed { .. } = link.breaker {
-                    let (old, new) = open_breaker(&cfg, now, 1);
-                    link.breaker = Breaker::Open {
-                        until: now + Duration::from_secs(breaker_backoff(&cfg, 1)),
-                        ejections: 1,
-                    };
-                    events.push(("breaker_open", old, new));
-                }
+            // 只有当前样本失败时才把 Unhealthy 交给断路器；成功样本不能
+            // 触发重新打开，否则半开探测刚关闭就会被陈旧窗口再次弹开。
+            if state == LinkState::Unhealthy
+                && !sample.ok
+                && !just_closed
+                && matches!(breaker, Breaker::Closed { .. })
+            {
+                let (old, new) = open_breaker(&cfg, now, 1);
+                breaker = Breaker::Open {
+                    until: now + Duration::from_secs(breaker_backoff(&cfg, 1)),
+                    ejections: 1,
+                };
+                events.push(("breaker_open", old, new));
             }
+            link.breaker = breaker;
             if state != link.state {
-                events.push(("state_change", link.state.as_str().into(), state.as_str().into()));
+                events.push((
+                    "state_change",
+                    link.state.as_str().into(),
+                    state.as_str().into(),
+                ));
                 link.state = state;
             }
 
@@ -705,7 +752,11 @@ impl SteadyPick {
         link.inflight = link.inflight.saturating_add(1);
     }
 
-    pub fn pick(&mut self, members: &[crate::pools_logic::PoolMember], now: Instant) -> SteadyChoice {
+    pub fn pick(
+        &mut self,
+        members: &[crate::pools_logic::PoolMember],
+        now: Instant,
+    ) -> SteadyChoice {
         let cfg = self.cfg.clone();
         let mut events: Vec<(String, &'static str, String, String)> = Vec::new();
         let mut infos: Vec<LinkInfo> = Vec::new();
@@ -716,6 +767,7 @@ impl SteadyPick {
                 .links
                 .entry(member.host.clone())
                 .or_insert_with(|| Link::new(limit0));
+            link.active = member.connections.min(u64::from(u32::MAX)) as u32;
             if link.advance(&cfg, now) {
                 events.push((
                     member.host.clone(),
@@ -728,7 +780,7 @@ impl SteadyPick {
             let (breaker_open, half_open, half_remaining) = match link.breaker {
                 Breaker::Closed { .. } => (false, false, 0),
                 Breaker::Open { .. } => (true, false, 0),
-                Breaker::HalfOpen { remaining } => (false, true, remaining),
+                Breaker::HalfOpen { remaining, .. } => (false, true, remaining),
             };
             infos.push(LinkInfo {
                 host: member.host.clone(),
@@ -737,8 +789,9 @@ impl SteadyPick {
                 half_open,
                 half_remaining,
                 score: link.score(&cfg, state),
-                inflight: link.inflight,
+                queue: link.queue(),
                 limit: link.limit,
+                cooling: member.cooling,
             });
         }
 
@@ -780,16 +833,29 @@ impl SteadyPick {
             if info.half_open && info.half_remaining == 0 {
                 continue;
             }
-            if !info.breaker_open && info.state == LinkState::Unhealthy && !un_eject[index] {
+            if !info.breaker_open
+                && !info.half_open
+                && info.state == LinkState::Unhealthy
+                && !un_eject[index]
+            {
                 continue;
             }
             pool.push(index);
         }
 
+        let warm: Vec<usize> = pool
+            .iter()
+            .copied()
+            .filter(|&index| !infos[index].cooling)
+            .collect();
+        if !warm.is_empty() {
+            pool = warm;
+        }
+
         let limited: Vec<usize> = pool
             .iter()
             .copied()
-            .filter(|&index| (infos[index].inflight as f64) < infos[index].limit.max(1.0))
+            .filter(|&index| (infos[index].queue as f64) < infos[index].limit.max(1.0))
             .collect();
         if !limited.is_empty() {
             pool = limited;
@@ -906,10 +972,7 @@ impl SteadyPick {
     }
 
     pub fn weight(&self, host: &str) -> f64 {
-        self.links
-            .get(host)
-            .map(|link| link.weight)
-            .unwrap_or(1.0)
+        self.links.get(host).map(|link| link.weight).unwrap_or(1.0)
     }
 
     pub fn limit(&self, host: &str) -> f64 {
@@ -931,8 +994,8 @@ impl SteadyPick {
 
 fn breaker_ejections(breaker: &Breaker) -> u32 {
     match breaker {
-        Breaker::Open { ejections, .. } => *ejections,
-        _ => 0,
+        Breaker::Open { ejections, .. } | Breaker::HalfOpen { ejections, .. } => *ejections,
+        Breaker::Closed { .. } => 0,
     }
 }
 
@@ -947,8 +1010,7 @@ fn tune_weight(link: &mut Link, cfg: &SteadyConfig, state: LinkState) -> Option<
     link.pid_integral =
         (link.pid_integral + error).clamp(-cfg.pid.integral_clamp, cfg.pid.integral_clamp);
     let derivative = error - previous_error;
-    let output =
-        cfg.pid.kp * error + cfg.pid.ki * link.pid_integral + cfg.pid.kd * derivative;
+    let output = cfg.pid.kp * error + cfg.pid.ki * link.pid_integral + cfg.pid.kd * derivative;
     let desired = (1.0 + output).clamp(cfg.weight_floor, cfg.weight_ceiling);
     let delta = desired - link.weight;
     let step = if delta >= 0.0 {
@@ -968,7 +1030,7 @@ fn tune_weight(link: &mut Link, cfg: &SteadyConfig, state: LinkState) -> Option<
 
 fn adapt_limit(link: &mut Link, cfg: &SteadyConfig) -> Option<(String, String)> {
     let congested = link.smoothed.p95.unwrap_or(0.0) > cfg.adaptive.congestion_p95_ms
-        || link.inflight as f64 > cfg.adaptive.congestion_queue;
+        || link.queue() as f64 > cfg.adaptive.congestion_queue;
     if congested {
         link.calm_streak = 0;
         link.congestion_streak += 1;

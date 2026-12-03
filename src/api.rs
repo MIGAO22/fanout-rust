@@ -334,6 +334,8 @@ pub struct PoolSaveReq {
     pub strict_country: bool,
     #[serde(default)]
     pub auto_strategy: bool,
+    #[serde(default)]
+    pub steady: crate::steady_pick::SteadyConfig,
 }
 
 pub async fn pool_save(
@@ -363,6 +365,7 @@ pub async fn pool_save(
         preferred_countries: req.preferred_countries,
         strict_country: req.strict_country,
         auto_strategy: req.auto_strategy,
+        steady: req.steady,
     };
     pool.normalize();
     if let Err(err) = state.pools.check_pool_hosts(&mut pool).await {

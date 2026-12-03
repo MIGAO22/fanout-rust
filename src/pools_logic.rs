@@ -1703,11 +1703,7 @@ impl PoolRuntimeState {
         Self::with_steady(mode, step, crate::steady_pick::SteadyConfig::default())
     }
 
-    pub fn with_steady(
-        mode: &str,
-        step: usize,
-        steady: crate::steady_pick::SteadyConfig,
-    ) -> Self {
+    pub fn with_steady(mode: &str, step: usize, steady: crate::steady_pick::SteadyConfig) -> Self {
         Self {
             policy: PoolPolicy::new(mode, step),
             stats: HashMap::new(),

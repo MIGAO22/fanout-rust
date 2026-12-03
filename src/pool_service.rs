@@ -16,8 +16,8 @@ use crate::{
         parse_pool_seq, pool_reuse_pick, pool_view, probe_target_at, retire_slot, target_key,
         udp_probe_at, PoolFillState, PoolMember, PoolRuntimeState, StableLease, POOL_FILL_INTERVAL,
         POOL_FILL_SLOT_FLOOR, POOL_FILL_WAIT_UP, POOL_MODE_BALANCE, POOL_MODE_ROUND_ROBIN,
-        POOL_MODE_SINGLE, POOL_MODE_STABLE, POOL_PROBE_INTERVAL, POOL_RACE_STAGGER,
-        POOL_RACE_WIDTH, POOL_STABLE_BW_SAMPLE_KB, POOL_STABLE_SHED_THRESHOLD,
+        POOL_MODE_SINGLE, POOL_MODE_STABLE, POOL_MODE_STEADY, POOL_PROBE_INTERVAL,
+        POOL_RACE_STAGGER, POOL_RACE_WIDTH, POOL_STABLE_BW_SAMPLE_KB, POOL_STABLE_SHED_THRESHOLD,
         POOL_STABLE_UDP_RETEST, POOL_TRY_TIMEOUT,
     },
     process::output_command,
@@ -713,6 +713,7 @@ impl PoolService {
                     run.membership_changed();
                 }
                 run.reconfigure(&pool.mode, pool.rr_step);
+                run.set_steady_config(&pool.steady);
             }
         }
         self.ensure_listener(&pool).await?;
@@ -1529,8 +1530,8 @@ impl PoolService {
                         return Ok((socket, outcome.host, outcome.guard.unwrap()));
                     }
                     Err(error) => {
+                        run.note_failure_timed(&outcome.host, dial_timed_out(&error));
                         last_error = Some(error);
-                        run.note_failure(&outcome.host);
                     }
                 }
             }
@@ -1563,6 +1564,7 @@ impl PoolService {
                     | Some(POOL_MODE_ROUND_ROBIN)
                     | Some(POOL_MODE_BALANCE)
                     | Some(POOL_MODE_STABLE)
+                    | Some(POOL_MODE_STEADY)
             ) {
                 continue;
             }
@@ -2508,10 +2510,10 @@ impl PoolService {
                     return Ok((socket, outcome.host, outcome.guard.unwrap()));
                 }
                 Err(error) => {
+                    run.note_failure_timed(&outcome.host, dial_timed_out(&error));
                     if first_error.is_none() {
                         first_error = Some(error);
                     }
-                    run.note_failure(&outcome.host);
                     if started < width && started < total {
                         // 失败立即补位，不必再等错峰间隔
                         launch_at = Some(tokio::time::Instant::now());
@@ -2663,8 +2665,16 @@ fn note_outcome(runtime: &StdMutex<PoolRuntimeState>, outcome: &AttemptOutcome, 
     let mut runtime = lock_unpoisoned(runtime);
     match &outcome.result {
         Ok(_) => runtime.note_target_success(target, &outcome.host, outcome.elapsed, Utc::now()),
-        Err(_) => runtime.note_failure(&outcome.host, Utc::now()),
+        Err(error) => runtime.note_failure_timed(&outcome.host, dial_timed_out(error), Utc::now()),
     }
+}
+
+fn dial_timed_out(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+    })
 }
 
 async fn accept_loop(

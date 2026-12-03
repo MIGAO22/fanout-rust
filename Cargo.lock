@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "fanout-rust"
-version = "1.2.18"
+version = "1.2.29"
 dependencies = [
  "anyhow",
  "async-trait",

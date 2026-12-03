@@ -725,3 +725,24 @@ async fn listener_reads_updated_credentials_for_each_new_connection() {
 
     service.close().await;
 }
+
+#[test]
+fn stable_infra_errors_do_not_blame_exits() {
+    assert!(stable_infra_error(&anyhow::anyhow!("WARP 尚未握手")));
+    assert!(stable_infra_error(&anyhow::anyhow!(
+        "查询出口 IP 失败: 探测超时"
+    )));
+    assert!(stable_infra_error(&anyhow::anyhow!("成员身份已变化")));
+    assert!(stable_infra_error(&anyhow::anyhow!(
+        "出口只走到了 Cloudflare 中转（1.2.3.4），没走节点"
+    )));
+    assert!(!stable_infra_error(&anyhow::anyhow!(
+        "出口 IP 从 1.2.3.4 变成 5.6.7.8"
+    )));
+    assert!(!stable_infra_error(&anyhow::anyhow!(
+        "OpenVPN 已退出：openvpn 进程已退出"
+    )));
+    assert!(!stable_infra_error(&anyhow::anyhow!(
+        "稳定预检 UDP DNS 响应超时"
+    )));
+}

@@ -1461,3 +1461,110 @@ fn auto_strategy_adapts_to_member_quality_with_current_mode_hysteresis() {
         POOL_MODE_SINGLE
     );
 }
+
+#[test]
+fn stable_probe_cadence_relaxes_after_strong_verification() {
+    let now = Instant::now();
+    let members = [up_member("a", Duration::from_millis(40))];
+    let mut state = StableState::default();
+    state.reconcile(&members, now);
+    assert!(state.begin_probe("a", now));
+    state.finish_probe("a", true, Duration::from_millis(40), now);
+    assert!(state.begin_probe("a", now));
+    state.finish_probe("a", true, Duration::from_millis(40), now);
+    state.mark_verified("a", Duration::from_millis(40), now);
+    // 强验证仍新鲜：20 秒不再催探针，120 秒才到下一轮
+    assert!(!state.probe_due("a", now + Duration::from_secs(30)));
+    assert!(state.probe_due("a", now + Duration::from_secs(121)));
+}
+
+#[test]
+fn stable_udp_precheck_downgrades_and_retests() {
+    let now = Instant::now();
+    let mut state = StableState::default();
+    assert!(state.udp_probe_allowed("a", now));
+    assert!(!state.note_udp_failure("a", now));
+    assert!(!state.note_udp_failure("a", now));
+    assert!(state.note_udp_failure("a", now));
+    // 降级窗口内只信 TCP
+    assert!(!state.udp_probe_allowed("a", now + Duration::from_secs(60)));
+    // 重测窗口结束后重新允许 UDP
+    assert!(state.udp_probe_allowed("a", now + Duration::from_secs(601)));
+    state.note_udp_success("a");
+    assert!(state.udp_probe_allowed("a", now));
+}
+
+#[test]
+fn stable_infra_failure_keeps_exit_health() {
+    let now = Instant::now();
+    let members = [up_member("a", Duration::from_millis(40))];
+    let mut state = StableState::default();
+    state.reconcile(&members, now);
+    assert!(state.begin_probe("a", now));
+    state.finish_probe("a", true, Duration::from_millis(40), now);
+    assert!(state.begin_probe("a", now));
+    state.finish_probe("a", true, Duration::from_millis(40), now);
+    // 验证设施故障只清在途标记，成功计数和健康状态原样保留
+    assert!(state.begin_probe("a", now));
+    state.finish_probe_infra("a");
+    assert!(state.eligible(&members, "a"));
+    assert!(state.begin_probe("a", now));
+}
+
+#[test]
+fn stable_affinity_evicts_lru_instead_of_clearing() {
+    let now = Instant::now();
+    let members = [up_member("a", Duration::from_millis(40))];
+    let mut state = StableState::default();
+    state.reconcile(&members, now);
+    assert!(state.begin_transition("a".into(), now));
+    state.mark_verified("a", Duration::from_millis(40), now);
+    assert!(state.commit("a", &members, now));
+    for index in 0..POOL_AFFINITY_MAX {
+        state.note_dial_success(&format!("t{index}"), "a", Duration::from_millis(1), now);
+    }
+    assert_eq!(state.affinity.len(), POOL_AFFINITY_MAX);
+    state.note_dial_success("overflow", "a", Duration::from_millis(1), now);
+    assert_eq!(state.affinity.len(), POOL_AFFINITY_MAX);
+    assert!(!state.affinity.contains_key("t0"));
+    assert!(state.affinity.contains_key("overflow"));
+    assert!(state
+        .affinity
+        .contains_key(&format!("t{}", POOL_AFFINITY_MAX - 1)));
+}
+
+#[test]
+fn stable_sheds_new_targets_when_active_is_overloaded() {
+    let now = Instant::now();
+    let mut active = up_member("a", Duration::from_millis(40));
+    let mut standby = up_member("b", Duration::from_millis(45));
+    let members = [active.clone(), standby.clone()];
+    let mut state = StableState::default();
+    state.reconcile(&members, now);
+    assert!(state.begin_transition("a".into(), now));
+    state.mark_verified("a", Duration::from_millis(40), now);
+    assert!(state.commit("a", &members, now));
+    assert!(state.begin_probe("b", now));
+    state.finish_probe("b", true, Duration::from_millis(45), now);
+    assert!(state.begin_probe("b", now));
+    state.finish_probe("b", true, Duration::from_millis(45), now);
+
+    // 负载不高：正常咬 active
+    active.connections = 10;
+    standby.connections = 0;
+    let members = [active.clone(), standby.clone()];
+    assert!(state
+        .acquire_shed_lease("t0", &members, POOL_STABLE_SHED_THRESHOLD)
+        .is_none());
+
+    // active 过载：新目标租给最轻的合格备选，active 不变
+    active.connections = POOL_STABLE_SHED_THRESHOLD;
+    let members = [active.clone(), standby.clone()];
+    let lease = state
+        .acquire_shed_lease("t1", &members, POOL_STABLE_SHED_THRESHOLD)
+        .expect("overloaded active should shed");
+    assert_eq!(lease.host, "b");
+    assert_eq!(state.affinity.get("t1").map(String::as_str), Some("b"));
+    assert_eq!(state.status(&members, now).active, "a");
+    state.release_lease(&lease);
+}

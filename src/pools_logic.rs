@@ -2,7 +2,7 @@ use crate::models::{self, Pool, PoolMemberView, PoolStore, PoolView, SocksCred, 
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -53,10 +53,20 @@ pub const POOL_RACE_WIDTH: usize = 3;
 /// 并发出口两枪之间的错峰间隔。
 pub const POOL_RACE_STAGGER: Duration = Duration::from_millis(120);
 pub const POOL_STABLE_PROBE_INTERVAL: Duration = Duration::from_secs(20);
+/// 强验证结果仍新鲜的健康备选降频探针，避免每 20 秒全组空转。
+pub const POOL_STABLE_PROBE_RELAXED: Duration = Duration::from_secs(120);
 pub const POOL_STABLE_SUCCESSES: u32 = 2;
 pub const POOL_STABLE_OBSERVE: Duration = Duration::from_secs(30);
 pub const POOL_STABLE_PREVIOUS_PIN: Duration = Duration::from_secs(600);
 pub const POOL_STABLE_FAILURES: u32 = 2;
+/// 强验证新鲜窗口与重验间隔。
+pub const POOL_STABLE_STRONG_FRESH: Duration = Duration::from_secs(30);
+pub const POOL_STABLE_STRONG_RETRY: Duration = Duration::from_secs(60);
+/// 连续 UDP 预检失败达到该次数后，出口在重测窗口内只信 TCP。
+pub const POOL_STABLE_UDP_DOWNGRADE: u32 = 3;
+pub const POOL_STABLE_UDP_RETEST: Duration = Duration::from_secs(600);
+/// active 出口连接数达到该阈值后，新目标临时租给最轻的合格备选（过载让路）。
+pub const POOL_STABLE_SHED_THRESHOLD: u64 = 192;
 
 pub const POOL_FILL_INTERVAL: Duration = Duration::from_secs(10);
 pub const POOL_FILL_DEAD_AFTER: Duration = Duration::from_secs(90);
@@ -727,6 +737,8 @@ struct StableMemberHealth {
     last_success: Option<Instant>,
     strong_verified_at: Option<Instant>,
     retry_at: Option<Instant>,
+    udp_failures: u32,
+    udp_skip_until: Option<Instant>,
 }
 
 impl Default for StableMemberHealth {
@@ -739,6 +751,8 @@ impl Default for StableMemberHealth {
             last_success: None,
             strong_verified_at: None,
             retry_at: None,
+            udp_failures: 0,
+            udp_skip_until: None,
         }
     }
 }
@@ -781,6 +795,7 @@ pub struct StableState {
     rollback_until: Option<Instant>,
     health: HashMap<String, StableMemberHealth>,
     affinity: HashMap<String, String>,
+    affinity_order: VecDeque<String>,
 }
 
 fn stable_ewma(previous: Duration, sample: Duration) -> Duration {
@@ -822,6 +837,8 @@ impl StableState {
         self.inflight.retain(|host| hosts.contains(host.as_str()));
         self.affinity
             .retain(|_, host| hosts.contains(host.as_str()));
+        self.affinity_order
+            .retain(|target| self.affinity.contains_key(target));
         if self
             .active
             .as_deref()
@@ -902,6 +919,48 @@ impl StableState {
         }
     }
 
+    /// 过载让路：active 连接数达到阈值时，把新目标临时租给最轻的合格备选。
+    /// 只加租约与亲和，不改 active/route_version，切换语义不受影响。
+    pub fn acquire_shed_lease(
+        &mut self,
+        target: &str,
+        members: &[PoolMember],
+        threshold: u64,
+    ) -> Option<StableLease> {
+        let active = self.active.clone()?;
+        let active_load = member_of(members, &active)
+            .map(|member| member.connections)
+            .unwrap_or(0);
+        if active_load < threshold {
+            return None;
+        }
+        let mut candidates: Vec<&PoolMember> = members
+            .iter()
+            .filter(|member| member.host != active && self.eligible(members, &member.host))
+            .collect();
+        candidates.sort_by_key(|member| (member.connections, member.latency));
+        let picked = candidates.first()?;
+        if picked.connections.saturating_add(1) >= active_load {
+            return None;
+        }
+        if !self.affinity.contains_key(target) {
+            while self.affinity.len() >= POOL_AFFINITY_MAX {
+                if let Some(oldest) = self.affinity_order.pop_front() {
+                    self.affinity.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.affinity_order.push_back(target.to_string());
+        }
+        self.affinity.insert(target.to_string(), picked.host.clone());
+        *self.leases.entry(picked.host.clone()).or_default() += 1;
+        Some(StableLease {
+            host: picked.host.clone(),
+            route_version: self.route_version,
+        })
+    }
+
     pub fn pinned(&self, host: &str, now: Instant) -> bool {
         self.active.as_deref() == Some(host)
             || (self.previous.as_deref() == Some(host)
@@ -927,6 +986,12 @@ impl StableState {
         }
         self.inflight.insert(host.to_string());
         true
+    }
+
+    /// 只清掉在途标记，不动健康计数：用于「验证设施自身故障/身份变化」
+    /// 这类不能归咎于出口的失败，避免把好出口误标坏。
+    pub fn finish_probe_infra(&mut self, host: &str) {
+        self.inflight.remove(host);
     }
 
     pub fn finish_probe(&mut self, host: &str, ok: bool, latency: Duration, now: Instant) {
@@ -982,11 +1047,38 @@ impl StableState {
         health.latency = latency;
     }
 
+    /// 该出口当前是否允许做 UDP 预检（进入降级重测窗口时只信 TCP）。
+    pub fn udp_probe_allowed(&self, host: &str, now: Instant) -> bool {
+        self.health
+            .get(host)
+            .is_none_or(|health| health.udp_skip_until.is_none_or(|until| now >= until))
+    }
+
+    /// 记录一次「TCP 通但 UDP 不通」；达到阈值后进入只信 TCP 的重测窗口。
+    /// 返回本次是否刚触发降级。
+    pub fn note_udp_failure(&mut self, host: &str, now: Instant) -> bool {
+        let health = self.health.entry(host.to_string()).or_default();
+        health.udp_failures = health.udp_failures.saturating_add(1);
+        if health.udp_failures >= POOL_STABLE_UDP_DOWNGRADE {
+            health.udp_failures = 0;
+            health.udp_skip_until = Some(now + POOL_STABLE_UDP_RETEST);
+            return true;
+        }
+        false
+    }
+
+    pub fn note_udp_success(&mut self, host: &str) {
+        if let Some(health) = self.health.get_mut(host) {
+            health.udp_failures = 0;
+            health.udp_skip_until = None;
+        }
+    }
+
     pub fn strong_fresh(&self, host: &str, now: Instant) -> bool {
         self.health
             .get(host)
             .and_then(|health| health.strong_verified_at)
-            .is_some_and(|verified| now.duration_since(verified) < Duration::from_secs(30))
+            .is_some_and(|verified| now.duration_since(verified) < POOL_STABLE_STRONG_FRESH)
     }
 
     pub fn strong_due(&self, host: &str, now: Instant) -> bool {
@@ -995,7 +1087,7 @@ impl StableState {
                 && health.successes >= POOL_STABLE_SUCCESSES
                 && health
                     .strong_verified_at
-                    .is_none_or(|verified| now.duration_since(verified) >= Duration::from_secs(60))
+                    .is_none_or(|verified| now.duration_since(verified) >= POOL_STABLE_STRONG_RETRY)
         })
     }
 
@@ -1003,8 +1095,16 @@ impl StableState {
         if self.active.as_deref() != Some(host) && !self.leases.contains_key(host) {
             return;
         }
-        if !self.affinity.contains_key(target) && self.affinity.len() >= POOL_AFFINITY_MAX {
-            self.affinity.clear();
+        if !self.affinity.contains_key(target) {
+            // LRU 逐条淘汰，别整表清空造成所有目标同时重新选路。
+            while self.affinity.len() >= POOL_AFFINITY_MAX {
+                if let Some(oldest) = self.affinity_order.pop_front() {
+                    self.affinity.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.affinity_order.push_back(target.to_string());
         }
         self.affinity.insert(target.to_string(), host.to_string());
         let health = self.health.entry(host.to_string()).or_default();
@@ -1136,12 +1236,25 @@ impl StableState {
         if self.inflight.contains(host) {
             return false;
         }
-        self.health.get(host).map_or(true, |health| {
-            health.retry_at.is_some_and(|retry| now >= retry)
-                || health
-                    .last_success
-                    .is_none_or(|last| now.duration_since(last) >= POOL_STABLE_PROBE_INTERVAL)
-        })
+        let Some(health) = self.health.get(host) else {
+            return true;
+        };
+        if health.retry_at.is_some_and(|retry| now >= retry) {
+            return true;
+        }
+        // 分层节奏：强验证仍新鲜的健康备选降频，未知/可疑成员保持高频。
+        let interval = if health.health == StableHealth::Healthy
+            && health
+                .strong_verified_at
+                .is_some_and(|verified| now.duration_since(verified) < POOL_STABLE_STRONG_RETRY)
+        {
+            POOL_STABLE_PROBE_RELAXED
+        } else {
+            POOL_STABLE_PROBE_INTERVAL
+        };
+        health
+            .last_success
+            .is_none_or(|last| now.duration_since(last) >= interval)
     }
 
     pub fn status(&self, members: &[PoolMember], now: Instant) -> StableStatus {

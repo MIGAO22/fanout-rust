@@ -17,7 +17,7 @@ use crate::{
         PoolMember, PoolRuntimeState, StableLease, POOL_FILL_INTERVAL, POOL_FILL_SLOT_FLOOR,
         POOL_FILL_WAIT_UP, POOL_MODE_BALANCE, POOL_MODE_ROUND_ROBIN, POOL_MODE_SINGLE,
         POOL_MODE_STABLE, POOL_PROBE_INTERVAL, POOL_PROBE_TARGET, POOL_RACE_STAGGER,
-        POOL_RACE_WIDTH, POOL_TRY_TIMEOUT,
+        POOL_RACE_WIDTH, POOL_STABLE_SHED_THRESHOLD, POOL_STABLE_UDP_RETEST, POOL_TRY_TIMEOUT,
     },
     socks5::{serve_socks, DialGuard, DialNetwork, DialSocket, SocksDialer},
 };
@@ -352,6 +352,35 @@ impl PoolRun {
         lock_unpoisoned(&self.runtime)
             .stable
             .mark_light_verified(host, latency, Instant::now());
+    }
+
+    fn stable_finish_probe_infra(&self, host: &str) {
+        lock_unpoisoned(&self.runtime).stable.finish_probe_infra(host);
+    }
+
+    fn stable_udp_probe_allowed(&self, host: &str) -> bool {
+        lock_unpoisoned(&self.runtime)
+            .stable
+            .udp_probe_allowed(host, Instant::now())
+    }
+
+    fn stable_note_udp_failure(&self, host: &str) -> bool {
+        lock_unpoisoned(&self.runtime)
+            .stable
+            .note_udp_failure(host, Instant::now())
+    }
+
+    fn stable_note_udp_success(&self, host: &str) {
+        lock_unpoisoned(&self.runtime).stable.note_udp_success(host);
+    }
+
+    fn stable_acquire_shed_lease(&self, target: &str, members: &[PoolMember]) -> Option<StableLease> {
+        if self.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        lock_unpoisoned(&self.runtime)
+            .stable
+            .acquire_shed_lease(target, members, POOL_STABLE_SHED_THRESHOLD)
     }
 
     fn stable_no_active(&self) -> bool {
@@ -949,7 +978,13 @@ impl PoolService {
         Ok(())
     }
 
-    async fn stable_light_probe(&self, member: &ResolvedMember) -> Result<Duration> {
+    /// 轻预检：TCP 必测；UDP 在降级重测窗口内跳过（只信 TCP）。
+    /// `udp: None` 表示本轮跳过，调用方据此决定是否记录 UDP 结果。
+    async fn stable_light_probe(
+        &self,
+        member: &ResolvedMember,
+        probe_udp: bool,
+    ) -> Result<LightProbeOutcome> {
         if !self.member_current(member).await {
             anyhow::bail!("成员身份已变化");
         }
@@ -959,11 +994,18 @@ impl PoolService {
             .ok_or_else(|| anyhow!("成员没有隧道运行时"))?;
         tunnel.runtime.local_ready().await?;
         let tcp = self.stable_tcp_probe(member).await?;
-        self.stable_udp_probe(member).await?;
+        let udp = if probe_udp {
+            Some(self.stable_udp_probe(member).await)
+        } else {
+            None
+        };
         if !self.member_current(member).await {
             anyhow::bail!("预检期间成员身份已变化");
         }
-        Ok(tcp)
+        Ok(LightProbeOutcome {
+            latency: tcp,
+            udp,
+        })
     }
 
     async fn stable_strong_verify(
@@ -1012,10 +1054,26 @@ impl PoolService {
         member: &ResolvedMember,
         membership_epoch: u64,
     ) -> Result<Duration> {
-        let latency = self.stable_light_probe(member).await?;
+        let host = member.member.host.clone();
+        let udp_allowed = run.stable_udp_probe_allowed(&host);
+        let outcome = self.stable_light_probe(member, udp_allowed).await?;
+        if let Some(udp) = outcome.udp {
+            match udp {
+                Ok(()) => run.stable_note_udp_success(&host),
+                Err(error) => {
+                    if run.stable_note_udp_failure(&host) {
+                        tracing::info!(
+                            "稳定备选 {host} 连续 UDP 预检失败，{} 秒内仅用 TCP 预检",
+                            POOL_STABLE_UDP_RETEST.as_secs()
+                        );
+                    }
+                    return Err(error.context("稳定预检 UDP 失败"));
+                }
+            }
+        }
         self.stable_strong_verify(run, member, membership_epoch)
             .await?;
-        Ok(latency)
+        Ok(outcome.latency)
     }
 
     async fn stable_dial(
@@ -1028,13 +1086,25 @@ impl PoolService {
     ) -> Result<(DialSocket, String, DialGuard)> {
         let mut policy_members: Vec<PoolMember> =
             members.iter().map(|member| member.member.clone()).collect();
+        run.apply_state(&mut policy_members);
         run.apply_target_state(target, &mut policy_members);
+        let loads = self.slot_loads();
+        for member in &mut policy_members {
+            if let Some((connections, bps)) = loads.get(&member.slot) {
+                member.connections = *connections;
+                member.bps = *bps;
+            }
+        }
         run.stable_reconcile(&policy_members);
 
         let selected = {
             let _switch = run.stable_switch.lock().await;
             run.stable_reconcile(&policy_members);
-            if let Some(lease) = run.stable_acquire_lease(target, &policy_members) {
+            // 过载让路：active 太忙时新目标临时租给最轻的合格备选，不改变 active。
+            let shed = run.stable_acquire_shed_lease(target, &policy_members);
+            if let Some(lease) =
+                shed.or_else(|| run.stable_acquire_lease(target, &policy_members))
+            {
                 (lease.host.clone(), lease)
             } else {
                 let membership_epoch = run.membership_epoch();
@@ -1062,13 +1132,30 @@ impl PoolService {
                     // 从可用出口切走时仍然走强预检。
                     let light_only = run.stable_no_active();
                     let preflight = if light_only || run.stable_strong_fresh(&host) {
-                        self.stable_light_probe(member).await.map(|latency| {
-                            if light_only {
-                                Some((latency, false))
-                            } else {
-                                None
-                            }
-                        })
+                        let udp_allowed = run.stable_udp_probe_allowed(&host);
+                        self.stable_light_probe(member, udp_allowed)
+                            .await
+                            .and_then(|outcome| {
+                                if let Some(udp) = outcome.udp {
+                                    match udp {
+                                        Ok(()) => run.stable_note_udp_success(&host),
+                                        Err(error) => {
+                                            if run.stable_note_udp_failure(&host) {
+                                                tracing::info!(
+                                                    "稳定备选 {host} 连续 UDP 预检失败，{} 秒内仅用 TCP 预检",
+                                                    POOL_STABLE_UDP_RETEST.as_secs()
+                                                );
+                                            }
+                                            return Err(error.context("稳定预检 UDP 失败"));
+                                        }
+                                    }
+                                }
+                                Ok(if light_only {
+                                    Some((outcome.latency, false))
+                                } else {
+                                    None
+                                })
+                            })
                     } else {
                         self.stable_preflight(run, member, membership_epoch)
                             .await
@@ -1100,8 +1187,13 @@ impl PoolService {
                             run.stable_abort_transition(&policy_members);
                         }
                         Err(error) => {
+                            // 验证设施自身故障不归咎于出口，保持健康计数不动。
+                            if stable_infra_error(&error) {
+                                run.stable_finish_probe_infra(&host);
+                            } else {
+                                run.stable_finish_probe(&host, false, Duration::ZERO);
+                            }
                             last_error = Some(error);
-                            run.stable_finish_probe(&host, false, Duration::ZERO);
                             run.stable_abort_transition(&policy_members);
                         }
                     }
@@ -1360,16 +1452,51 @@ impl PoolService {
                         let _permit = probe_limit.acquire_owned().await.ok();
                         if let Some(inner) = weak.upgrade() {
                             let service = PoolService { inner };
+                            let probe_udp = run_for_probe.stable_udp_probe_allowed(&host);
                             let attempt = tokio::select! {
                                 biased;
                                 _ = shutdown.cancelled() => None,
-                                result = service.stable_light_probe(&member) => Some(result),
+                                result = service.stable_light_probe(&member, probe_udp) => Some(result),
                             };
                             let attempt = attempt
                                 .filter(|_| run_for_probe.membership_epoch() == membership_epoch);
                             if let Some(result) = attempt {
                                 match result {
-                                    Ok(latency) => {
+                                    Ok(outcome) => {
+                                        let latency = outcome.latency;
+                                        let udp_ok = match outcome.udp {
+                                            None => true,
+                                            Some(Ok(())) => {
+                                                lock_unpoisoned(&runtime)
+                                                    .stable
+                                                    .note_udp_success(&host);
+                                                true
+                                            }
+                                            Some(Err(error)) => {
+                                                let downgraded = lock_unpoisoned(&runtime)
+                                                    .stable
+                                                    .note_udp_failure(&host, Instant::now());
+                                                if downgraded {
+                                                    tracing::info!(
+                                                        "稳定备选 {host} 连续 UDP 预检失败，{} 秒内仅用 TCP 预检",
+                                                        POOL_STABLE_UDP_RETEST.as_secs()
+                                                    );
+                                                }
+                                                debug!(
+                                                    "稳定模式备选 {host} UDP 预检失败: {error}"
+                                                );
+                                                lock_unpoisoned(&runtime).stable.finish_probe(
+                                                    &host,
+                                                    false,
+                                                    Duration::ZERO,
+                                                    Instant::now(),
+                                                );
+                                                false
+                                            }
+                                        };
+                                        if !udp_ok {
+                                            // UDP 失败已按预检失败计入，本轮不再晋升。
+                                        } else {
                                         lock_unpoisoned(&runtime).note_success(
                                             &host,
                                             latency,
@@ -1420,24 +1547,40 @@ impl PoolService {
                                                 }
                                                 Err(error) => {
                                                     debug!("稳定模式强预检 {host} 失败: {error}");
-                                                    lock_unpoisoned(&runtime).stable.finish_probe(
-                                                        &host,
-                                                        false,
-                                                        Duration::ZERO,
-                                                        Instant::now(),
-                                                    );
+                                                    if stable_infra_error(&error) {
+                                                        lock_unpoisoned(&runtime)
+                                                            .stable
+                                                            .finish_probe_infra(&host);
+                                                    } else {
+                                                        lock_unpoisoned(&runtime).stable.finish_probe(
+                                                            &host,
+                                                            false,
+                                                            Duration::ZERO,
+                                                            Instant::now(),
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
+                                        }
                                     }
                                     Err(error) => {
-                                        debug!("稳定模式备选 {host} 预检失败: {error}");
-                                        lock_unpoisoned(&runtime).stable.finish_probe(
-                                            &host,
-                                            false,
-                                            Duration::ZERO,
-                                            Instant::now(),
-                                        );
+                                        if stable_infra_error(&error) {
+                                            debug!(
+                                                "稳定模式备选 {host} 预检设施故障（不记出口失败）: {error}"
+                                            );
+                                            lock_unpoisoned(&runtime).stable.finish_probe_infra(
+                                                &host,
+                                            );
+                                        } else {
+                                            debug!("稳定模式备选 {host} 预检失败: {error}");
+                                            lock_unpoisoned(&runtime).stable.finish_probe(
+                                                &host,
+                                                false,
+                                                Duration::ZERO,
+                                                Instant::now(),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -2157,6 +2300,12 @@ struct AttemptOutcome {
     guard: Option<DialGuard>,
 }
 
+struct LightProbeOutcome {
+    latency: Duration,
+    /// None 表示本轮跳过了 UDP 预检（该出口处于只信 TCP 的重测窗口）。
+    udp: Option<Result<()>>,
+}
+
 fn usable(member: &ResolvedMember) -> bool {
     member.member.up && !member.member.namespace.is_empty() && member.dialer.is_some()
 }
@@ -2244,6 +2393,24 @@ async fn dial_candidate_inner(
         result,
         guard,
     }
+}
+
+/// 判定稳定模式预检失败是否来自验证设施自身（WARP/观测探针/身份变化），
+/// 这类失败不能归咎于出口，不做健康计分，避免把好出口误标坏。
+fn stable_infra_error(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_lowercase();
+    [
+        "warp 尚未握手",
+        "warp 握手未就绪",
+        "cloudflare 中转",
+        "成员身份已变化",
+        "出口组或成员已变化",
+        "探测超时",
+        "探测任务失败",
+        "没有可用探测源",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
 }
 
 fn note_outcome(runtime: &StdMutex<PoolRuntimeState>, outcome: &AttemptOutcome, target: &str) {

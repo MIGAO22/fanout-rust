@@ -1583,3 +1583,135 @@ fn probe_sources_rotate_through_every_target() {
     let udp: HashSet<(&str, &str)> = (0..POOL_UDP_PROBES.len()).map(udp_probe_at).collect();
     assert_eq!(udp.len(), POOL_UDP_PROBES.len());
 }
+
+#[test]
+fn stable_bandwidth_samples_seed_then_overwrite_then_ewma() {
+    let now = Instant::now();
+    let mut state = StableState::default();
+    // 先验只是占位，且立刻到期（该抽测了）
+    state.seed_bw("a", 1000);
+    assert_eq!(state.health["a"].throughput_kbps, 1000);
+    assert!(state.bw_due("a", now));
+    // 首个实测覆盖先验
+    state.note_bw("a", 4000, now);
+    assert_eq!(state.health["a"].throughput_kbps, 4000);
+    assert!(!state.bw_due("a", now + Duration::from_secs(100)));
+    assert!(state.bw_due("a", now + Duration::from_secs(301)));
+    // 之后做 EWMA：4000 + 0.4*(2000-4000) = 3200
+    state.note_bw("a", 2000, now + Duration::from_secs(301));
+    assert_eq!(state.health["a"].throughput_kbps, 3200);
+}
+
+fn bw_members() -> ([PoolMember; 2], Instant) {
+    let now = Instant::now();
+    let members = [
+        up_member("a", Duration::ZERO),
+        up_member("b", Duration::ZERO),
+    ];
+    (members, now)
+}
+
+fn commit_bandwidth_active(state: &mut StableState, members: &[PoolMember], now: Instant) {
+    state.reconcile(members, now);
+    for _ in 0..2 {
+        assert!(state.begin_probe("b", now));
+        state.finish_probe("b", true, Duration::from_millis(40), now);
+    }
+    for _ in 0..2 {
+        assert!(state.begin_probe("a", now));
+        state.finish_probe("a", true, Duration::from_millis(60), now);
+    }
+    state.mark_verified("a", Duration::from_millis(60), now);
+    assert!(state.begin_transition("a".into(), now));
+    assert!(state.commit("a", members, now));
+    state.reconcile(members, now + Duration::from_secs(31));
+    assert_eq!(
+        state.status(members, now + Duration::from_secs(31)).phase,
+        "active"
+    );
+}
+
+#[test]
+fn stable_switch_triggers_on_sustained_bandwidth_gap() {
+    let (members, now) = bw_members();
+    let mut state = StableState::default();
+    state.seed_bw("a", 1000);
+    state.seed_bw("b", 6000);
+    commit_bandwidth_active(&mut state, &members, now);
+    // 冷却期内不切
+    assert!(state
+        .stutter_candidate(&members, now + Duration::from_secs(31))
+        .is_none());
+    // 冷却后：连续 2 轮成立才切
+    let later = now + Duration::from_secs(601);
+    assert!(state.stutter_candidate(&members, later).is_none());
+    assert_eq!(
+        state.stutter_candidate(&members, later).as_deref(),
+        Some("b")
+    );
+}
+
+#[test]
+fn stable_bandwidth_recovery_resets_streak() {
+    let (members, now) = bw_members();
+    let mut state = StableState::default();
+    state.seed_bw("a", 1000);
+    state.seed_bw("b", 6000);
+    commit_bandwidth_active(&mut state, &members, now);
+    let later = now + Duration::from_secs(601);
+    assert!(state.stutter_candidate(&members, later).is_none());
+    // a 带宽恢复（EWMA 抬到 4552）：条件不再成立，计数清零
+    for _ in 0..3 {
+        state.note_bw("a", 5500, later);
+    }
+    assert!(state.stutter_candidate(&members, later).is_none());
+    // 再次劣化：又要连续 2 轮才切
+    state.note_bw("a", 1000, later);
+    assert!(state.stutter_candidate(&members, later).is_none());
+    assert_eq!(
+        state.stutter_candidate(&members, later).as_deref(),
+        Some("b")
+    );
+}
+
+#[test]
+fn stable_switch_skips_candidates_with_bad_latency() {
+    let (members, now) = bw_members();
+    let mut state = StableState::default();
+    state.reconcile(&members, now);
+    // b 的探测延迟 400ms（>容忍上限 300ms），即便带宽高也不该抢位
+    for _ in 0..2 {
+        assert!(state.begin_probe("b", now));
+        state.finish_probe("b", true, Duration::from_millis(400), now);
+    }
+    for _ in 0..2 {
+        assert!(state.begin_probe("a", now));
+        state.finish_probe("a", true, Duration::from_millis(60), now);
+    }
+    state.mark_verified("a", Duration::from_millis(60), now);
+    assert!(state.begin_transition("a".into(), now));
+    assert!(state.commit("a", &members, now));
+    state.reconcile(&members, now + Duration::from_secs(31));
+    state.seed_bw("a", 1000);
+    state.seed_bw("b", 6000);
+    let later = now + Duration::from_secs(601);
+    assert!(state.stutter_candidate(&members, later).is_none());
+    assert!(state.stutter_candidate(&members, later).is_none());
+}
+
+#[test]
+fn stable_active_probes_stay_frequent_after_strong_verification() {
+    let (members, now) = bw_members();
+    let mut state = StableState::default();
+    state.seed_bw("a", 1000);
+    commit_bandwidth_active(&mut state, &members, now);
+    // active 即使强验证新鲜也保持 20 秒节奏
+    state.mark_verified("a", Duration::from_millis(60), now);
+    assert!(state.begin_probe("a", now));
+    state.finish_probe("a", true, Duration::from_millis(60), now);
+    assert!(state.probe_due("a", now + Duration::from_secs(21)));
+    // 备选验证新鲜则降频
+    state.mark_verified("b", Duration::from_millis(40), now);
+    assert!(!state.probe_due("b", now + Duration::from_secs(21)));
+    assert!(state.probe_due("b", now + Duration::from_secs(121)));
+}

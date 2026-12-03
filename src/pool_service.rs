@@ -17,7 +17,8 @@ use crate::{
         udp_probe_at, PoolFillState, PoolMember, PoolRuntimeState, StableLease, POOL_FILL_INTERVAL,
         POOL_FILL_SLOT_FLOOR, POOL_FILL_WAIT_UP, POOL_MODE_BALANCE, POOL_MODE_ROUND_ROBIN,
         POOL_MODE_SINGLE, POOL_MODE_STABLE, POOL_PROBE_INTERVAL, POOL_RACE_STAGGER,
-        POOL_RACE_WIDTH, POOL_STABLE_SHED_THRESHOLD, POOL_STABLE_UDP_RETEST, POOL_TRY_TIMEOUT,
+        POOL_RACE_WIDTH, POOL_STABLE_BW_SAMPLE_KB, POOL_STABLE_SHED_THRESHOLD,
+        POOL_STABLE_UDP_RETEST, POOL_TRY_TIMEOUT,
     },
     socks5::{serve_socks, DialGuard, DialNetwork, DialSocket, SocksDialer},
 };
@@ -170,6 +171,7 @@ struct PoolServiceInner {
     closed: AtomicBool,
     shutdown: CancellationToken,
     probe_task: StdMutex<Option<JoinHandle<()>>>,
+    bw_task: StdMutex<Option<JoinHandle<()>>>,
     fill_task: StdMutex<Option<JoinHandle<()>>>,
 }
 
@@ -178,6 +180,9 @@ impl Drop for PoolServiceInner {
         self.closed.store(true, Ordering::SeqCst);
         self.shutdown.cancel();
         if let Some(task) = lock_unpoisoned(&self.probe_task).take() {
+            task.abort();
+        }
+        if let Some(task) = lock_unpoisoned(&self.bw_task).take() {
             task.abort();
         }
         if let Some(task) = lock_unpoisoned(&self.fill_task).take() {
@@ -395,6 +400,32 @@ impl PoolRun {
         lock_unpoisoned(&self.runtime).stable.note_udp_success(host);
     }
 
+    fn stable_bw_due(&self, host: &str) -> bool {
+        lock_unpoisoned(&self.runtime)
+            .stable
+            .bw_due(host, Instant::now())
+    }
+
+    fn stable_seed_bw(&self, host: &str, kbps: u64) {
+        lock_unpoisoned(&self.runtime).stable.seed_bw(host, kbps);
+    }
+
+    fn stable_note_bw(&self, host: &str, kbps: u64) {
+        lock_unpoisoned(&self.runtime)
+            .stable
+            .note_bw(host, kbps, Instant::now());
+    }
+
+    fn stable_stutter_candidate(&self, members: &[PoolMember]) -> Option<String> {
+        lock_unpoisoned(&self.runtime)
+            .stable
+            .stutter_candidate(members, Instant::now())
+    }
+
+    fn stable_active(&self) -> String {
+        lock_unpoisoned(&self.runtime).stable.active_host()
+    }
+
     fn stable_acquire_shed_lease(
         &self,
         target: &str,
@@ -584,6 +615,7 @@ impl PoolService {
             closed: AtomicBool::new(false),
             shutdown: CancellationToken::new(),
             probe_task: StdMutex::new(None),
+            bw_task: StdMutex::new(None),
             fill_task: StdMutex::new(None),
         });
         let service = Self { inner };
@@ -597,8 +629,10 @@ impl PoolService {
         }
 
         let shutdown = service.inner.shutdown.clone();
-        let task = tokio::spawn(probe_loop(service.clone(), shutdown));
+        let task = tokio::spawn(probe_loop(service.clone(), shutdown.clone()));
         *lock_unpoisoned(&service.inner.probe_task) = Some(task);
+        let task = tokio::spawn(stable_bw_loop(service.clone(), shutdown));
+        *lock_unpoisoned(&service.inner.bw_task) = Some(task);
         Ok(service)
     }
 
@@ -1000,6 +1034,48 @@ impl PoolService {
         Ok(())
     }
 
+    /// 带宽抽测：经该出口下载固定字节，返回 kbps。失败只记录不扣健康分。
+    async fn stable_bw_probe(&self, member: &ResolvedMember) -> Result<u64> {
+        if !self.member_current(member).await {
+            anyhow::bail!("成员身份已变化");
+        }
+        let namespace = member.member.namespace.clone();
+        if namespace.is_empty() {
+            anyhow::bail!("成员命名空间为空");
+        }
+        let bytes = POOL_STABLE_BW_SAMPLE_KB.saturating_mul(1024);
+        let url = format!("https://speed.cloudflare.com/__down?bytes={bytes}");
+        let args = vec![
+            "netns".into(),
+            "exec".into(),
+            namespace,
+            "curl".into(),
+            "-s".into(),
+            "-L".into(),
+            "--max-time".into(),
+            "10".into(),
+            "-o".into(),
+            "/dev/null".into(),
+            "-w".into(),
+            "%{speed_download}".into(),
+            url,
+        ];
+        let probe = tokio::task::spawn_blocking(move || output_command("ip", &args)).await;
+        let bytes_per_sec: f64 = match probe {
+            Ok(Ok(output)) => String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(0.0),
+            Ok(Err(error)) => anyhow::bail!("带宽抽测命令失败: {error}"),
+            Err(error) => anyhow::bail!("带宽抽测任务失败: {error}"),
+        };
+        let kbps = (bytes_per_sec * 8.0 / 1000.0).max(0.0) as u64;
+        if kbps == 0 {
+            anyhow::bail!("带宽抽测没有拿到有效速率");
+        }
+        Ok(kbps)
+    }
+
     /// 轻预检：TCP 必测；UDP 在降级重测窗口内跳过（只信 TCP）。
     /// `udp: None` 表示本轮跳过，调用方据此决定是否记录 UDP 结果。
     async fn stable_light_probe(
@@ -1065,6 +1141,49 @@ impl PoolService {
         }
         run.stable_reconcile(members);
         run.stable_promote_verified(&host, members);
+    }
+
+    /// 带宽卡顿切换：对候选做强预检，通过后走原子切换（已有连接靠租约继续）。
+    async fn stable_switch_verified(
+        &self,
+        run: &Arc<PoolRun>,
+        member: &ResolvedMember,
+        members: &[PoolMember],
+        membership_epoch: u64,
+    ) {
+        if run.membership_epoch() != membership_epoch || !self.member_current(member).await {
+            return;
+        }
+        let host = member.member.host.clone();
+        let _switch = run.stable_switch.lock().await;
+        if run.membership_epoch() != membership_epoch || !self.member_current(member).await {
+            return;
+        }
+        run.stable_reconcile(members);
+        if !run.stable_begin_transition(host.clone()) {
+            return;
+        }
+        match self
+            .stable_strong_verify(run, member, membership_epoch)
+            .await
+        {
+            Ok(()) => {
+                let from = run.stable_active();
+                if run.stable_commit(&host, members) {
+                    tracing::info!("稳定出口带宽卡顿切换：{} -> {}", from, host);
+                } else {
+                    run.stable_abort_transition(members);
+                }
+            }
+            Err(error) => {
+                if stable_infra_error(&error) {
+                    run.stable_finish_probe_infra(&host);
+                } else {
+                    run.stable_finish_probe(&host, false, Duration::ZERO);
+                }
+                run.stable_abort_transition(members);
+            }
+        }
     }
 
     async fn stable_preflight(
@@ -1641,6 +1760,85 @@ impl PoolService {
     }
 
     /// Starts autofill after persisted tunnels have been restored.
+    /// 稳定模式的带宽维护：给未知成员补先验、抽测到期出口、按带宽判据触发切换。
+    async fn stable_bw_pass(&self) {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        for pool in self.pools() {
+            let Some(run) = self.run_of(&pool.id) else {
+                continue;
+            };
+            let resolved = self.resolved_members(&pool.id).await;
+            if resolved.is_empty() {
+                continue;
+            }
+            let mut policy_members: Vec<PoolMember> = resolved
+                .iter()
+                .map(|member| member.member.clone())
+                .collect();
+            run.apply_state(&mut policy_members);
+            let current_mode = run.current_mode();
+            let mode = auto_pool_mode(&pool, &policy_members, &current_mode);
+            if !matches!(canonical_pool_mode(mode), Some(POOL_MODE_STABLE)) {
+                continue;
+            }
+            run.stable_reconcile(&policy_members);
+            // VPN Gate 标称速度做先验（首个实测覆盖）。
+            for member in &resolved {
+                if let Some(tunnel) = member.tunnel.as_ref() {
+                    let speed = tunnel.state().await.node.speed_mbps;
+                    if speed > 0.0 {
+                        run.stable_seed_bw(&member.member.host, (speed * 1000.0) as u64);
+                    }
+                }
+            }
+            // 每轮抽测一个到期成员；probe_limit 限并发。
+            if let Some(member) = resolved
+                .iter()
+                .find(|member| usable(member) && run.stable_bw_due(&member.member.host))
+                .cloned()
+            {
+                let service = PoolService {
+                    inner: Arc::clone(&self.inner),
+                };
+                let run_probe = Arc::clone(&run);
+                let host = member.member.host.clone();
+                let probe_limit = Arc::clone(&self.inner.probe_limit);
+                tokio::spawn(async move {
+                    let _permit = probe_limit.acquire_owned().await.ok();
+                    match service.stable_bw_probe(&member).await {
+                        Ok(kbps) => {
+                            run_probe.stable_note_bw(&host, kbps);
+                            debug!("稳定带宽抽测 {host}: {kbps} kbps");
+                        }
+                        Err(error) => debug!("稳定带宽抽测 {host} 失败: {error}"),
+                    }
+                });
+            }
+            // 卡顿切换：带宽为主判据，延迟仅设容忍上限。
+            if let Some(target) = run.stable_stutter_candidate(&policy_members) {
+                if let Some(member) = resolved
+                    .iter()
+                    .find(|member| member.member.host == target && usable(member))
+                    .cloned()
+                {
+                    let service = PoolService {
+                        inner: Arc::clone(&self.inner),
+                    };
+                    let run_switch = Arc::clone(&run);
+                    let epoch = run.membership_epoch();
+                    let members = policy_members.clone();
+                    tokio::spawn(async move {
+                        service
+                            .stable_switch_verified(&run_switch, &member, &members, epoch)
+                            .await;
+                    });
+                }
+            }
+        }
+    }
+
     pub fn start_fill_task(&self) {
         if self.inner.closed.load(Ordering::SeqCst)
             || lock_unpoisoned(&self.inner.fill_task).is_some()
@@ -2020,6 +2218,11 @@ impl PoolService {
         self.inner.shutdown.cancel();
         let probe_task = lock_unpoisoned(&self.inner.probe_task).take();
         if let Some(task) = probe_task {
+            task.abort();
+            let _ = task.await;
+        }
+        let bw_task = lock_unpoisoned(&self.inner.bw_task).take();
+        if let Some(task) = bw_task {
             task.abort();
             let _ = task.await;
         }
@@ -2501,6 +2704,21 @@ async fn probe_loop(service: PoolService, shutdown: CancellationToken) {
             _ = ticker.tick() => {
                 service.probe_stale().await;
             }
+        }
+    }
+}
+
+async fn stable_bw_loop(service: PoolService, shutdown: CancellationToken) {
+    // 10 秒一拍：18 个成员也能在 300 秒抽测窗口内轮完。
+    let mut ticker = interval_at(
+        Instant::now() + Duration::from_secs(10),
+        Duration::from_secs(10),
+    );
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            _ = ticker.tick() => service.stable_bw_pass().await,
         }
     }
 }

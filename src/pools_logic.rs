@@ -78,6 +78,18 @@ pub const POOL_STABLE_UDP_DOWNGRADE: u32 = 3;
 pub const POOL_STABLE_UDP_RETEST: Duration = Duration::from_secs(600);
 /// active 出口连接数达到该阈值后，新目标临时租给最轻的合格备选（过载让路）。
 pub const POOL_STABLE_SHED_THRESHOLD: u64 = 192;
+/// 带宽判据：延迟漂亮但限速的出口不能占着 active。
+/// 抽测 512KB、每 300 秒一轮；active 吞吐持续低于最优备选 1.5 倍且差 ≥2 Mbps，
+/// 连续 2 轮成立才切换（强预检后原子切换，10 分钟冷却）。
+pub const POOL_STABLE_BW_INTERVAL: Duration = Duration::from_secs(300);
+pub const POOL_STABLE_BW_SAMPLE_KB: u64 = 512;
+pub const POOL_STABLE_BW_EWMA: f64 = 0.4;
+pub const POOL_STABLE_BW_SWITCH_RATIO: f64 = 1.5;
+pub const POOL_STABLE_BW_MIN_GAIN_KBPS: u64 = 2_000;
+pub const POOL_STABLE_BW_SUSTAIN: u32 = 2;
+pub const POOL_STABLE_BW_COOLDOWN: Duration = Duration::from_secs(600);
+/// 卡顿候选的延迟容忍上限：又慢延迟又高的出口不该抢位。
+pub const POOL_STABLE_LATENCY_TOLERANCE: Duration = Duration::from_millis(300);
 
 pub const POOL_FILL_INTERVAL: Duration = Duration::from_secs(10);
 pub const POOL_FILL_DEAD_AFTER: Duration = Duration::from_secs(90);
@@ -749,6 +761,10 @@ struct StableMemberHealth {
     retry_at: Option<Instant>,
     udp_failures: u32,
     udp_skip_until: Option<Instant>,
+    /// 实测吞吐 EWMA（kbps）；0 表示未知。`bw_seeded` 表示当前值只是先验。
+    throughput_kbps: u64,
+    bw_seeded: bool,
+    bw_at: Option<Instant>,
 }
 
 impl Default for StableMemberHealth {
@@ -763,6 +779,9 @@ impl Default for StableMemberHealth {
             retry_at: None,
             udp_failures: 0,
             udp_skip_until: None,
+            throughput_kbps: 0,
+            bw_seeded: false,
+            bw_at: None,
         }
     }
 }
@@ -806,6 +825,8 @@ pub struct StableState {
     health: HashMap<String, StableMemberHealth>,
     affinity: HashMap<String, String>,
     affinity_order: VecDeque<String>,
+    switched_at: Option<Instant>,
+    bw_hits: u32,
 }
 
 fn stable_ewma(previous: Duration, sample: Duration) -> Duration {
@@ -1085,6 +1106,103 @@ impl StableState {
         }
     }
 
+    /// 该出口是否到了下一轮带宽抽测时间（未知成员立即到期）。
+    pub fn bw_due(&self, host: &str, now: Instant) -> bool {
+        self.health.get(host).is_none_or(|health| {
+            health
+                .bw_at
+                .is_none_or(|at| now.duration_since(at) >= POOL_STABLE_BW_INTERVAL)
+        })
+    }
+
+    /// 用 VPN Gate 标称速度做先验（只是占位，首个实测样本会覆盖）。
+    pub fn seed_bw(&mut self, host: &str, kbps: u64) {
+        if kbps == 0 {
+            return;
+        }
+        let health = self.health.entry(host.to_string()).or_default();
+        if health.throughput_kbps == 0 && !health.bw_seeded {
+            health.throughput_kbps = kbps;
+            health.bw_seeded = true;
+        }
+    }
+
+    /// 记录一轮实测吞吐（kbps）。首个实测覆盖先验，之后做 EWMA。
+    pub fn note_bw(&mut self, host: &str, kbps: u64, now: Instant) {
+        if kbps == 0 {
+            return;
+        }
+        let health = self.health.entry(host.to_string()).or_default();
+        if health.throughput_kbps == 0 || !health.bw_seeded {
+            health.throughput_kbps = kbps;
+        } else {
+            let previous = health.throughput_kbps as f64;
+            let sample = kbps as f64;
+            let next = previous + POOL_STABLE_BW_EWMA * (sample - previous);
+            health.throughput_kbps = next.max(0.0) as u64;
+        }
+        health.bw_seeded = true;
+        health.bw_at = Some(now);
+    }
+
+    /// 带宽卡顿识别：active 吞吐连续明显低于最优备选时，返回切换目标。
+    pub fn stutter_candidate(&mut self, members: &[PoolMember], now: Instant) -> Option<String> {
+        if self.active.is_none() || !matches!(self.phase, StablePhase::Active) {
+            self.bw_hits = 0;
+            return None;
+        }
+        if self
+            .switched_at
+            .is_some_and(|at| now.duration_since(at) < POOL_STABLE_BW_COOLDOWN)
+        {
+            return None;
+        }
+        let active = self.active.clone().unwrap_or_default();
+        let Some(active_health) = self.health.get(&active) else {
+            self.bw_hits = 0;
+            return None;
+        };
+        if active_health.health != StableHealth::Healthy {
+            self.bw_hits = 0;
+            return None;
+        }
+        let active_bw = active_health.throughput_kbps;
+        if active_bw == 0 {
+            self.bw_hits = 0;
+            return None;
+        }
+        let best = members
+            .iter()
+            .filter(|member| member.host != active && self.eligible(members, &member.host))
+            .filter_map(|member| {
+                self.health
+                    .get(&member.host)
+                    .map(|health| (member.host.clone(), health.throughput_kbps, health.latency))
+            })
+            .filter(|(_, kbps, latency)| *kbps > 0 && *latency <= POOL_STABLE_LATENCY_TOLERANCE)
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+        let Some((host, best_bw, _)) = best else {
+            self.bw_hits = 0;
+            return None;
+        };
+        let ratio_bad = best_bw as f64 >= active_bw as f64 * POOL_STABLE_BW_SWITCH_RATIO;
+        let gain_bad = best_bw.saturating_sub(active_bw) >= POOL_STABLE_BW_MIN_GAIN_KBPS;
+        if ratio_bad && gain_bad {
+            self.bw_hits = self.bw_hits.saturating_add(1);
+            if self.bw_hits >= POOL_STABLE_BW_SUSTAIN {
+                self.bw_hits = 0;
+                return Some(host);
+            }
+        } else {
+            self.bw_hits = 0;
+        }
+        None
+    }
+
+    pub fn active_host(&self) -> String {
+        self.active.clone().unwrap_or_default()
+    }
+
     pub fn strong_fresh(&self, host: &str, now: Instant) -> bool {
         self.health
             .get(host)
@@ -1204,6 +1322,8 @@ impl StableState {
         self.transition = None;
         self.rollback_until = Some(now + POOL_STABLE_OBSERVE);
         self.phase = StablePhase::Observing;
+        self.switched_at = Some(now);
+        self.bw_hits = 0;
         true
     }
 
@@ -1240,6 +1360,8 @@ impl StableState {
         self.route_version = self.route_version.saturating_add(1);
         self.rollback_until = Some(now + POOL_STABLE_OBSERVE);
         self.phase = StablePhase::Observing;
+        self.switched_at = Some(now);
+        self.bw_hits = 0;
         true
     }
 
@@ -1252,6 +1374,12 @@ impl StableState {
         };
         if health.retry_at.is_some_and(|retry| now >= retry) {
             return true;
+        }
+        // Active 的样本决定切换判据，永远保持高频探测。
+        if self.active.as_deref() == Some(host) {
+            return health
+                .last_success
+                .is_none_or(|last| now.duration_since(last) >= POOL_STABLE_PROBE_INTERVAL);
         }
         // 分层节奏：强验证仍新鲜的健康备选降频，未知/可疑成员保持高频。
         let interval = if health.health == StableHealth::Healthy

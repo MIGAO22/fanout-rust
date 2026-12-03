@@ -483,6 +483,7 @@ async fn warp_overview(state: &AppState) -> WarpOverview {
             overview.live += 1;
         }
     }
+    overview.doh = state.manager.settings().await.dns.doh;
     overview
 }
 
@@ -493,6 +494,36 @@ pub async fn warp_get(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 #[derive(Deserialize)]
 pub struct WarpQuery {
     pub on: String,
+}
+
+#[derive(Deserialize)]
+pub struct DohQuery {
+    pub doh: String,
+}
+
+/// 切换隧道 DNS 加密（DoH）：只改解析路径，不需要重连任何出口。
+pub async fn dns_set(State(state): State<Arc<AppState>>, Query(q): Query<DohQuery>) -> Response {
+    let on = match q.doh.as_str() {
+        "1" | "true" => true,
+        "0" | "false" => false,
+        _ => return error(StatusCode::BAD_REQUEST, "doh 只能是 1 或 0"),
+    };
+    let mut settings = state.manager.settings().await;
+    settings.dns.doh = on;
+    if let Err(e) = state.manager.update_settings(settings).await {
+        return internal(e);
+    }
+    crate::tunnel_runtime::flush_dns_cache();
+    Json(json!({
+        "ok": true,
+        "doh": on,
+        "message": if on {
+            "DNS 加密已开启：域名解析走 DoH，出口志愿者看不到明文查询"
+        } else {
+            "DNS 加密已关闭：域名查询会以明文经过隧道出口"
+        }
+    }))
+    .into_response()
 }
 
 pub async fn warp_set(State(state): State<Arc<AppState>>, Query(q): Query<WarpQuery>) -> Response {
@@ -768,6 +799,7 @@ pub struct SettingsReq {
     pub residential_only: Option<bool>,
     pub conn: Option<ConnSettings>,
     pub warp_pool: Option<WarpPoolSettings>,
+    pub chain_enabled: Option<bool>,
     pub metrics_token: Option<String>,
 }
 
@@ -777,6 +809,7 @@ pub async fn settings(
 ) -> Response {
     let mut restarting = false;
     let mut renewed_session = None;
+    let mut chain_changed = false;
     let mut base_path = state.basepath.clone();
     if let Some(Json(req)) = body {
         let old = state.manager.settings().await;
@@ -810,6 +843,12 @@ pub async fn settings(
         if let Some(pool) = req.warp_pool {
             next.warp.get_or_insert_with(Default::default).pool = pool;
         }
+        chain_changed = req
+            .chain_enabled
+            .is_some_and(|chain| chain != old.chain.enabled);
+        if let Some(chain) = req.chain_enabled {
+            next.chain.enabled = chain;
+        }
         if let Some(token) = req.metrics_token {
             let token = token.trim().to_string();
             next.metrics_token = (!token.is_empty()).then_some(token);
@@ -833,6 +872,13 @@ pub async fn settings(
             return internal(e);
         }
         state.warp.refresh_pool().await;
+        if chain_changed {
+            // 双跳开关改变链路结构，逐条重连让新配置生效。
+            for t in state.manager.tunnels().await {
+                let old_host = t.host().await;
+                state.manager.reconnect(t, old_host).await;
+            }
+        }
         if restarting {
             tokio::spawn(async {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -849,6 +895,7 @@ pub async fn settings(
         "residential_only": s.residential_only(),
         "conn": s.conn,
         "warp_pool": s.warp().pool,
+        "chain_enabled": s.chain.enabled,
         "metrics_token_set": s.metrics_token.as_deref().is_some_and(|token| !token.is_empty()),
         "restarting": restarting,
         "version": env!("CARGO_PKG_VERSION")

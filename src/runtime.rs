@@ -8,6 +8,11 @@ use crate::socks5::SocksDialer;
 #[async_trait]
 pub trait TunnelRuntime: Send + Sync {
     async fn start(&self, node: &Node) -> Result<String>;
+    /// 双跳启动：`chain` 为第二跳节点，默认实现退化为单跳。
+    async fn start_chain(&self, node: &Node, chain: Option<&Node>) -> Result<String> {
+        let _ = chain;
+        self.start(node).await
+    }
     async fn stop(&self) -> Result<()>;
     async fn set_cred(&self, cred: SocksCred) -> Result<()>;
     async fn probe_exit_ip(&self) -> Result<String>;

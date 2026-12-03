@@ -986,6 +986,8 @@ impl Manager {
         let settings = self.settings().await;
         let quarantine = Duration::from_secs(settings.conn.node_quarantine_secs);
         let warp_enabled = settings.warp().enabled;
+        let chain_enabled = settings.chain.enabled;
+        let chain_pool = candidates.clone();
         let mut last = "没有可用候选节点".to_string();
         for (i, node) in candidates.into_iter().enumerate() {
             if generation != t.generation() || !self.active(t).await {
@@ -1003,8 +1005,19 @@ impl Manager {
                 crate::nodes::swap_note(i, &home, &node.country_code)
             };
             t.set_status("starting", &note).await;
+            let hop2 = if chain_enabled {
+                match chain_peer(&node, &chain_pool) {
+                    Some(peer) => Some(peer.clone()),
+                    None => {
+                        last = "双跳出口需要至少两个不同的候选节点".to_string();
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let started = Instant::now();
-            match t.runtime.start(&node).await {
+            match t.runtime.start_chain(&node, hop2.as_ref()).await {
                 Ok(ip) => {
                     if generation != t.generation() || !self.active(t).await {
                         return (false, last);
@@ -1592,6 +1605,13 @@ impl Manager {
 const HEALTH_PASS_MIN_SECS: u64 = 180;
 const HEALTH_PROBE_MIN_SECS: u64 = 60;
 const WARP_PRUNE_LIMIT: Duration = Duration::from_secs(60);
+
+/// 双跳的第二跳：优先不同国家、其次不同主机；找不到返回 None。
+fn chain_peer<'a>(node: &Node, pool: &'a [Node]) -> Option<&'a Node> {
+    pool.iter()
+        .filter(|candidate| candidate.hostname != node.hostname)
+        .min_by_key(|candidate| usize::from(candidate.country_code == node.country_code))
+}
 
 fn failed_exit_retry_due(
     status: &str,

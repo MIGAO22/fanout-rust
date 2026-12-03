@@ -108,6 +108,9 @@ pub struct Exit {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WarpOverview {
     pub enabled: bool,
+    /// 隧道 DNS 是否走 DoH（出口看不到明文域名查询）。
+    #[serde(default)]
+    pub doh: bool,
     pub ready: bool,
     pub reason: String,
     pub need_tools: bool,

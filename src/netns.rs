@@ -689,17 +689,20 @@ fn connect_udp<A: ToSocketAddrs + Send + 'static>(
 
 /// Whether tun0 currently has an IPv4 address in this namespace.
 pub fn tun0_up(namespace: &str) -> bool {
+    tun_up(namespace, "tun0")
+}
+
+/// Whether the given tun device has an IPv4 address in this namespace.
+pub fn tun_up(namespace: &str, dev: &str) -> bool {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = namespace;
+        let _ = (namespace, dev);
         return false;
     }
 
     #[cfg(target_os = "linux")]
     {
-        let args = strings([
-            "netns", "exec", namespace, "ip", "-4", "addr", "show", "tun0",
-        ]);
+        let args = strings(["netns", "exec", namespace, "ip", "-4", "addr", "show", dev]);
         output_command("ip", &args)
             .map(|output| String::from_utf8_lossy(&output.stdout).contains("inet "))
             .unwrap_or(false)
@@ -725,12 +728,21 @@ pub fn netns_has_default(namespace: &str) -> bool {
     }
 }
 
-fn tun_timeout(budget: Duration) -> anyhow::Error {
-    anyhow!("等待 tun0 就绪超时（预算 {:.0} 秒）", budget.as_secs_f64())
+fn tun_timeout(dev: &str, budget: Duration) -> anyhow::Error {
+    anyhow!("等待 {dev} 就绪超时（预算 {:.0} 秒）", budget.as_secs_f64())
 }
 
 /// Wait for tun0's IPv4 address, returning immediately if OpenVPN exits.
 pub async fn wait_tun_up(process: &OvpnProc, namespace: &str, budget: Duration) -> Result<()> {
+    wait_device_up(process, namespace, "tun0", budget).await
+}
+
+pub async fn wait_device_up(
+    process: &OvpnProc,
+    namespace: &str,
+    dev: &str,
+    budget: Duration,
+) -> Result<()> {
     let deadline = Instant::now() + budget;
     let mut ticker = tokio::time::interval(Duration::from_millis(400));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -738,7 +750,7 @@ pub async fn wait_tun_up(process: &OvpnProc, namespace: &str, budget: Duration) 
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            bail!("{}", tun_timeout(budget));
+            bail!("{}", tun_timeout(dev, budget));
         }
 
         tokio::select! {
@@ -751,15 +763,16 @@ pub async fn wait_tun_up(process: &OvpnProc, namespace: &str, budget: Duration) 
             _ = ticker.tick() => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    bail!("{}", tun_timeout(budget));
+                    bail!("{}", tun_timeout(dev, budget));
                 }
                 let namespace = namespace.to_string();
-                let check = tokio::task::spawn_blocking(move || tun0_up(&namespace));
+                let dev = dev.to_string();
+                let check = tokio::task::spawn_blocking(move || tun_up(&namespace, &dev));
                 match timeout(remaining, check).await {
                     Ok(Ok(true)) => return Ok(()),
                     Ok(Ok(false)) => {}
-                    Ok(Err(error)) => bail!("检查 tun0 失败: {error}"),
-                    Err(_) => bail!("{}", tun_timeout(budget)),
+                    Ok(Err(error)) => bail!("检查设备失败: {error}"),
+                    Err(_) => bail!("{}", tun_timeout(dev.as_str(), budget)),
                 }
             }
         }

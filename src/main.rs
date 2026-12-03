@@ -237,6 +237,7 @@ async fn main() -> Result<()> {
         .route("/api/pool/delete", post(api::pool_delete))
         .route("/api/pool/cred", post(api::pool_cred))
         .route("/api/warp", get(api::warp_get).post(api::warp_set))
+        .route("/api/dns", post(api::dns_set))
         .route("/api/stats", get(api::stats))
         .route("/api/client/status", get(api::client_status))
         .route("/api/client/xray/apply", post(api::client_xray_apply))

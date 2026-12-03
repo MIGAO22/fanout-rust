@@ -22,7 +22,10 @@ use crate::{
     config::WebSettings,
     instance::Instance,
     models::{Node, SocksCred},
-    netns::{netns_has_default, route_has_default, tun0_up, wait_tun_up, Netns, NetnsDialer},
+    netns::{
+        netns_has_default, route_has_default, tun0_up, tun_up, wait_device_up, wait_tun_up, Netns,
+        NetnsDialer,
+    },
     nodes::{compression_off_args, data_cipher_args, node_supports_aead},
     observability::{ObservabilityStore, TrafficCounters},
     process::{
@@ -101,7 +104,84 @@ fn cached_ipv4_targets(key: &DnsCacheKey) -> Option<Vec<SocketAddr>> {
         .map(|(addresses, _)| addresses.clone())
 }
 
-async fn resolve_ipv4_targets(dialer: &NetnsDialer, addr: &str) -> Result<Vec<SocketAddr>> {
+/// 清空域名解析缓存：切换 DoH 开关后让后续连接重新按新路径解析。
+pub fn flush_dns_cache() {
+    lock_unpoisoned(dns_cache()).clear();
+}
+
+const DOH_ENDPOINTS: &[&str] = &[
+    // Cloudflare：JSON 需要 accept 头；Google：JSON 直接可用。
+    "https://1.1.1.1/dns-query",
+    "https://8.8.8.8/resolve",
+];
+
+fn doh_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// 从 DoH JSON 响应里取 A 记录。Cloudflare/Google 的 JSON 结构一致。
+fn parse_doh_answers(body: &str) -> Vec<Ipv4Addr> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    value
+        .get("Answer")
+        .and_then(|answers| answers.as_array())
+        .map(|answers| {
+            answers
+                .iter()
+                .filter(|answer| answer.get("type").and_then(|kind| kind.as_u64()) == Some(1))
+                .filter_map(|answer| answer.get("data").and_then(|data| data.as_str()))
+                .filter_map(|data| data.parse::<Ipv4Addr>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn doh_resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    let encoded = urlencoding::encode(host);
+    let mut last = "DoH 解析失败".to_string();
+    for endpoint in DOH_ENDPOINTS {
+        let url = format!("{endpoint}?name={encoded}&type=A");
+        let response = doh_client()
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/dns-json")
+            .send()
+            .await;
+        match response {
+            Ok(response) => match response.error_for_status() {
+                Ok(response) => match response.text().await {
+                    Ok(body) => {
+                        let addresses: Vec<SocketAddr> = parse_doh_answers(&body)
+                            .into_iter()
+                            .map(|ip| SocketAddr::from((ip, port)))
+                            .collect();
+                        if !addresses.is_empty() {
+                            return Ok(addresses);
+                        }
+                        last = format!("DoH 没有返回 A 记录（{endpoint}）");
+                    }
+                    Err(error) => last = format!("DoH 响应读取失败: {error}"),
+                },
+                Err(error) => last = format!("DoH 状态异常: {error}"),
+            },
+            Err(error) => last = format!("DoH 请求失败: {error}"),
+        }
+    }
+    anyhow::bail!("{last}")
+}
+
+async fn resolve_ipv4_targets(
+    dialer: &NetnsDialer,
+    addr: &str,
+    doh: bool,
+) -> Result<Vec<SocketAddr>> {
     let (host, port) = addr
         .rsplit_once(':')
         .ok_or_else(|| anyhow!("目标地址格式错误: {addr}"))?;
@@ -146,7 +226,19 @@ async fn resolve_ipv4_targets(dialer: &NetnsDialer, addr: &str) -> Result<Vec<So
             sender: Arc::clone(&sender),
             completed: false,
         };
-        let result = dialer.resolve_ipv4(host, port).await;
+        // DoH 开关打开时域名解析走加密 DNS（出口志愿者看不到明文查询）；
+        // DoH 全部端点失败才回退隧道内解析，保证可用性。
+        let result = if doh {
+            match doh_resolve(host, port).await {
+                Ok(addresses) => Ok(addresses),
+                Err(error) => {
+                    tracing::debug!("DoH 解析 {host} 失败，回退隧道内解析: {error:#}");
+                    dialer.resolve_ipv4(host, port).await
+                }
+            }
+        } else {
+            dialer.resolve_ipv4(host, port).await
+        };
         let stored = match &result {
             Ok(addresses) => Ok(addresses.clone()),
             Err(error) => Err(format!("解析目标 {addr} 失败: {error:#}")),
@@ -188,12 +280,14 @@ fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct NetnsSocksDialer {
     dialer: NetnsDialer,
     traffic: Arc<TrafficCounters>,
+    settings: Arc<RwLock<WebSettings>>,
 }
 
 #[async_trait]
 impl SocksDialer for NetnsSocksDialer {
     async fn dial(&self, network: DialNetwork, addr: &str) -> Result<DialSocket> {
-        let targets = resolve_ipv4_targets(&self.dialer, addr).await?;
+        let doh = self.settings.read().await.dns.doh;
+        let targets = resolve_ipv4_targets(&self.dialer, addr, doh).await?;
         if network == DialNetwork::Udp {
             let target = targets
                 .first()
@@ -239,6 +333,9 @@ pub struct LinuxTunnelRuntime {
     node: RwLock<Option<Node>>,
     cred: Arc<RwLock<SocksCred>>,
     proc: Mutex<Option<OvpnProc>>,
+    /// 双跳模式下第二跳（tun1）的 openvpn 进程。
+    chain_proc: Mutex<Option<OvpnProc>>,
+    chain_active: AtomicBool,
     listener: Mutex<Option<Arc<TcpListener>>>,
     accepting: AtomicBool,
     lifecycle: Mutex<()>,
@@ -271,6 +368,8 @@ impl LinuxTunnelRuntime {
             node: RwLock::new(None),
             cred: Arc::new(RwLock::new(cred)),
             proc: Mutex::new(None),
+            chain_proc: Mutex::new(None),
+            chain_active: AtomicBool::new(false),
             listener: Mutex::new(None),
             accepting: AtomicBool::new(false),
             lifecycle: Mutex::new(()),
@@ -287,6 +386,11 @@ impl LinuxTunnelRuntime {
             *stop = CancellationToken::new();
         }
         self.listener.lock().await.take();
+        if let Some(p) = self.chain_proc.lock().await.take() {
+            p.kill();
+            let _ = tokio::time::timeout(Duration::from_secs(3), p.wait_for_exit()).await;
+        }
+        self.chain_active.store(false, Ordering::Release);
         if let Some(p) = self.proc.lock().await.take() {
             p.kill();
             let _ = tokio::time::timeout(Duration::from_secs(3), p.wait_for_exit()).await;
@@ -327,6 +431,7 @@ impl LinuxTunnelRuntime {
         let dialer = Arc::new(NetnsSocksDialer {
             dialer: NetnsDialer::new(ns),
             traffic: self.traffic.clone(),
+            settings: Arc::clone(&self.settings),
         });
         let cred = self.cred.clone();
         let accepting = Arc::new(AtomicBool::new(true));
@@ -371,11 +476,8 @@ impl LinuxTunnelRuntime {
         });
         Ok(())
     }
-}
 
-#[async_trait]
-impl TunnelRuntime for LinuxTunnelRuntime {
-    async fn start(&self, node: &Node) -> Result<String> {
+    async fn start_inner(&self, node: &Node, chain: Option<&Node>) -> Result<String> {
         let _lifecycle = self.lifecycle.lock().await;
         self.stop_old().await;
         *self.dead.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -482,6 +584,109 @@ impl TunnelRuntime for LinuxTunnelRuntime {
                 *dead.lock().unwrap_or_else(|p| p.into_inner()) = Some(why);
             }
         });
+        self.chain_active.store(false, Ordering::Release);
+        if let Some(chain_node) = chain {
+            // 第二跳：OpenVPN 跑在第一跳的 netns 里（tun1），
+            // 默认路由切到 tun1，而跳到跳2服务器的流量钉回 tun0。
+            let chain_tag = format!("{}-chain", self.netns.name());
+            let (chain_cfg, _, chain_log) = openvpn_paths(&self.dir, &chain_tag);
+            write_file(&chain_cfg, chain_node.config.as_bytes(), 0o600)?;
+            let mut chain_args = vec![
+                "--config".into(),
+                chain_cfg.to_string_lossy().to_string(),
+                "--auth-user-pass".into(),
+                auth.to_string_lossy().to_string(),
+                "--auth-nocache".into(),
+                "--dev".into(),
+                "tun1".into(),
+                "--verb".into(),
+                "3".into(),
+                "--log".into(),
+                chain_log.to_string_lossy().to_string(),
+            ];
+            chain_args.extend(data_cipher_args(&version, aead_only));
+            if aead_only {
+                chain_args.extend(compression_off_args(&version));
+            }
+            chain_args.extend(warp_openvpn_args(on, tun_mtu));
+            chain_args.extend(warp_pull_filters(on, &version));
+            chain_args.extend(ovpn_tuning(budget, mssfix));
+            let chain_proc =
+                match spawn_openvpn_in_netns(&self.netns.name(), &bin, &chain_args).await {
+                    Ok(proc) => proc,
+                    Err(error) => {
+                        self.stop_old().await;
+                        return Err(anyhow!(
+                            "第二跳 openvpn 启动失败（{}）: {error}",
+                            chain_node.hostname
+                        ));
+                    }
+                };
+            *self.chain_proc.lock().await = Some(chain_proc.clone());
+            let ready = wait_device_up(&chain_proc, &self.netns.name(), "tun1", budget).await;
+            if let Err(error) = ready {
+                let hint = ovpn_log_hint(&chain_log);
+                let why = if hint.is_empty() {
+                    error.to_string()
+                } else {
+                    format!("{error}；{hint}")
+                };
+                self.stop_old().await;
+                return Err(anyhow!(one_line(
+                    &format!("第二跳 {} 未就绪：{why}", chain_node.hostname),
+                    500
+                )));
+            }
+            for gate in warp_gate_ips(&chain_node.config, &chain_node.ip) {
+                let args = vec![
+                    "netns".into(),
+                    self.netns.name(),
+                    "ip".into(),
+                    "route".into(),
+                    "replace".into(),
+                    format!("{gate}/32"),
+                    "dev".into(),
+                    "tun0".into(),
+                ];
+                if let Err(error) = output_command("ip", &args) {
+                    self.stop_old().await;
+                    return Err(anyhow!(
+                        "第二跳服务器路由配置失败（{}）: {error}",
+                        chain_node.hostname
+                    ));
+                }
+            }
+            let args = vec![
+                "netns".into(),
+                self.netns.name(),
+                "ip".into(),
+                "route".into(),
+                "replace".into(),
+                "default".into(),
+                "dev".into(),
+                "tun1".into(),
+            ];
+            if let Err(error) = output_command("ip", &args) {
+                self.stop_old().await;
+                return Err(anyhow!("第二跳默认路由配置失败: {error}"));
+            }
+            self.chain_active.store(true, Ordering::Release);
+            let watch = chain_proc;
+            let watch_log = chain_log;
+            let dead = self.dead.clone();
+            tokio::spawn(async move {
+                watch.watch_ovpn_exit(&watch_log).await;
+                if let Some(why) = watch.dead_reason() {
+                    *dead.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("第二跳 {why}"));
+                }
+            });
+            tracing::info!(
+                "隧道 {} 双跳启用：{} -> {}",
+                self.slot,
+                node.hostname,
+                chain_node.hostname
+            );
+        }
         if let Err(error) = self.start_listener().await {
             self.stop_old().await;
             return Err(error);
@@ -493,6 +698,17 @@ impl TunnelRuntime for LinuxTunnelRuntime {
                 Err(error)
             }
         }
+    }
+}
+
+#[async_trait]
+impl TunnelRuntime for LinuxTunnelRuntime {
+    async fn start(&self, node: &Node) -> Result<String> {
+        self.start_inner(node, None).await
+    }
+
+    async fn start_chain(&self, node: &Node, chain: Option<&Node>) -> Result<String> {
+        self.start_inner(node, chain).await
     }
 
     async fn stop(&self) -> Result<()> {
@@ -565,6 +781,7 @@ impl TunnelRuntime for LinuxTunnelRuntime {
                 Arc::new(NetnsSocksDialer {
                     dialer: NetnsDialer::new(self.netns.name()),
                     traffic: self.traffic.clone(),
+                    settings: Arc::clone(&self.settings),
                 })
             })
             .clone()
@@ -572,6 +789,9 @@ impl TunnelRuntime for LinuxTunnelRuntime {
 
     async fn healthy(&self) -> bool {
         if !tun0_up(&self.netns.name()) {
+            return false;
+        }
+        if self.chain_active.load(Ordering::Acquire) && !tun_up(&self.netns.name(), "tun1") {
             return false;
         }
         if self.settings.read().await.warp().enabled {
@@ -663,14 +883,31 @@ mod tests {
     #[tokio::test]
     async fn numeric_targets_skip_dns_and_reject_bad_ports() {
         let dialer = NetnsDialer::new("missing-test-netns");
-        let targets = resolve_ipv4_targets(&dialer, "1.2.3.4:443").await.unwrap();
+        let targets = resolve_ipv4_targets(&dialer, "1.2.3.4:443", false)
+            .await
+            .unwrap();
         assert_eq!(
             targets,
             vec![SocketAddr::from((Ipv4Addr::new(1, 2, 3, 4), 443))]
         );
-        assert!(resolve_ipv4_targets(&dialer, "1.2.3.4:not-a-port")
+        assert!(resolve_ipv4_targets(&dialer, "1.2.3.4:not-a-port", false)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn doh_answers_extract_only_a_records() {
+        let body = r#"{"Status":0,"Answer":[
+            {"name":"example.com","type":5,"data":"example.com."},
+            {"name":"example.com","type":1,"data":"93.184.216.34"},
+            {"name":"example.com","type":1,"data":"not-an-ip"}
+        ]}"#;
+        assert_eq!(
+            parse_doh_answers(body),
+            vec![Ipv4Addr::new(93, 184, 216, 34)]
+        );
+        assert!(parse_doh_answers("<html>bad</html>").is_empty());
+        assert!(parse_doh_answers(r#"{"Status":3}"#).is_empty());
     }
 
     #[tokio::test]

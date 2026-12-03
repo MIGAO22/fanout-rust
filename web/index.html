@@ -942,6 +942,22 @@ html[data-theme="dark"] .scr{background:rgba(0,0,0,.62)}
         <div class="pb timeline-list" id="timelineList"><div class="none">暂无健康事件</div></div>
       </details>
 
+      <!-- DNS 加密：域名解析走 DoH，出口志愿者日志里看不到明文域名查询 -->
+      <section class="wbar" id="dnsbar">
+        <span class="wi"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/>
+          <path d="M3.6 9h16.8M3.6 15h16.8"/>
+          <path d="M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z"/></svg></span>
+        <div class="tx">
+          <div class="tt">DNS 加密 <span class="badge idle" id="dnsbarBadge">读取中</span></div>
+          <div class="ss" id="dnsbarSub">开启后域名解析走 DoH，出口志愿者看不到明文查询</div>
+        </div>
+        <div class="mm">
+          <label class="sw" title="开启后域名解析走加密 DNS（DoH，Cloudflare/Google），不再以明文经过隧道出口">
+            <input type="checkbox" id="dnsbarSw"><span class="track"></span>
+          </label>
+        </div>
+      </section>
+
       <!-- WARP 中转：状态与开关都摆在这儿，每条出口的接入点写在它自己的卡片上 -->
       <section class="wbar" id="wbar">
         <span class="wi"><svg viewBox="0 0 24 24"><path d="M12 2 4 6v6c0 5 3.4 8.6 8 10 4.6-1.4 8-5 8-10V6z"/>
@@ -1330,6 +1346,18 @@ html[data-theme="dark"] .scr{background:rgba(0,0,0,.62)}
                 </div>
               </div>
               <div class="hint">间隔越短发现掉线越快，但每条隧道都在母机上起一个探测进程，别压太狠。</div>
+            </div>
+          </section>
+
+          <section class="set-card">
+            <div class="h">
+              <svg viewBox="0 0 24 24"><path d="M4 12h5M15 12h5"/><circle cx="9" cy="12" r="2.5"/><circle cx="15" cy="12" r="2.5"/></svg>
+              <h3>出口链路</h3>
+            </div>
+            <div class="b">
+              <label class="sw"><input type="checkbox" id="setChainEnabled"><span class="track"></span>
+                <span>双跳出口（隐私增强）</span></label>
+              <div class="hint">开启后每条出口先到一个跳板节点、再到第二个节点落地：跳板志愿者只看得到第二跳，落地志愿者只看得到跳板的公共出口——没有任何单个志愿者同时知道「你是谁」和「你访问什么」。代价：速度减半、延迟增加，且每条出口占用两个节点；保存后所有出口会逐条重连。</div>
             </div>
           </section>
 

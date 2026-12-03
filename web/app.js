@@ -627,6 +627,41 @@ function renderWarpBar(){
   $('#wbarSub').innerHTML = warpSub(w);
 }
 
+// DNS 加密开关：状态来自 /api/exits 的 warp.doh 字段，切换走 /api/dns。
+function renderDnsBar(){
+  const bar = $('#dnsbar');
+  if(!bar) return;
+  const w = view.warp || {};
+  const on = !!w.doh;
+  bar.classList.toggle('on', on);
+  $('#dnsbarSw').checked = on;
+  const badge = $('#dnsbarBadge');
+  badge.className = 'badge ' + (on ? 'ok' : 'idle');
+  badge.textContent = on ? '已开启' : '未开启';
+  $('#dnsbarSub').textContent = on
+    ? '域名解析走 DoH（Cloudflare/Google），出口看不到明文查询'
+    : '关闭时域名查询以明文经过隧道出口，志愿者能看到访问的域名';
+}
+
+$('#dnsbarSw').onchange = async e => {
+  const sw = e.currentTarget;
+  const on = sw.checked;
+  if(!on && !confirm('关闭 DNS 加密？\n\n域名查询会以明文经过隧道出口，出口志愿者日志里能看到你访问的域名。')) {
+    sw.checked = true;
+    return;
+  }
+  sw.disabled = true;
+  try{
+    const r = await api('/api/dns?doh=' + (on ? 1 : 0), {method:'POST'});
+    toast(r.message || ('DNS 加密已' + (on ? '开启' : '关闭')), 'ok');
+  }catch(err){
+    toast(err.message, 'bad');
+    sw.checked = !on;
+  }
+  sw.disabled = false;
+  poll();
+};
+
 function warpSub(w){
   if(!w.ready) return esc(w.reason || '这台机器跑不了中转');
   // 开关还关着、上次却没开成：这句比任何解释都该先看。作业里的失败几分钟后就淡出，
@@ -1232,6 +1267,7 @@ async function poll(){
     $('#exportAll').hidden = isXCL();
     renderExits();
     renderWarpBar();
+    renderDnsBar();
     renderPools();
     renderOrphans();
     renderKPI();
@@ -2038,6 +2074,7 @@ async function loadSettingsPage(){
     setV('#setSwitchCooldown', c.switch_cooldown_secs ?? DEF.switch_cooldown_secs);
     setV('#setNodeQuarantine', c.node_quarantine_secs ?? DEF.node_quarantine_secs);
     $('#setMetricsToken').value = '';
+    $('#setChainEnabled').checked = !!s.chain_enabled;
     const wp = s.warp_pool || {};
     $('#setWarpPoolEnabled').checked = !!wp.enabled;
     $('#setWarpPrewarm').checked = !!wp.prewarm;
@@ -2483,6 +2520,7 @@ $('#setSave').onclick = async e => {
     prewarm_ttl_secs: getV('#setWarpPoolTtl', 1800),
     rotate_after_failures: getV('#setWarpPoolRotate', 3),
   };
+  body.chain_enabled = $('#setChainEnabled').checked;
   const metricsToken = $('#setMetricsToken').value.trim();
   if(metricsToken) body.metrics_token = metricsToken;
 

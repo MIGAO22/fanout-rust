@@ -528,3 +528,24 @@ async fn enforce_exit_quality_switches_away_from_a_rejected_exit() {
     assert!(tunnel.exit_ip().await.is_empty());
     manager.shutdown().await;
 }
+
+#[test]
+fn chain_peer_prefers_other_country_then_other_host() {
+    let hop1 = node("a");
+    let peer = node("b"); // 同属 JP
+    let far = Node {
+        hostname: "c".into(),
+        country_code: "US".into(),
+        ..node("c")
+    };
+    let pool = [hop1.clone(), peer.clone(), far.clone()];
+    let picked = chain_peer(&hop1, &pool).expect("should find a peer");
+    assert_eq!(picked.hostname, "c", "优先不同国家的节点当第二跳");
+
+    let pool = [peer.clone(), hop1.clone()];
+    let picked = chain_peer(&hop1, &pool).expect("should fall back to another host");
+    assert_eq!(picked.hostname, "b");
+
+    let pool = [hop1.clone()];
+    assert!(chain_peer(&hop1, &pool).is_none());
+}

@@ -57,7 +57,25 @@ pub struct WebSettings {
     #[serde(default)]
     pub warp: Option<WarpSettings>,
     #[serde(default)]
+    pub dns: DnsSettings,
+    #[serde(default)]
+    pub chain: ChainSettings,
+    #[serde(default)]
     pub conn: ConnSettings,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsSettings {
+    /// 域名解析走 DoH（加密 DNS），出口志愿者看不到明文查询。
+    pub doh: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChainSettings {
+    /// 双跳出口：出口流量先到第二个节点再落地，拆开"身份"与"目的地"。
+    pub enabled: bool,
 }
 
 fn default_port() -> u16 {

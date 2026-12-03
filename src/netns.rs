@@ -766,13 +766,13 @@ pub async fn wait_device_up(
                     bail!("{}", tun_timeout(dev, budget));
                 }
                 let namespace = namespace.to_string();
-                let dev = dev.to_string();
-                let check = tokio::task::spawn_blocking(move || tun_up(&namespace, &dev));
+                let check_dev = dev.to_string();
+                let check = tokio::task::spawn_blocking(move || tun_up(&namespace, &check_dev));
                 match timeout(remaining, check).await {
                     Ok(Ok(true)) => return Ok(()),
                     Ok(Ok(false)) => {}
                     Ok(Err(error)) => bail!("检查设备失败: {error}"),
-                    Err(_) => bail!("{}", tun_timeout(dev.as_str(), budget)),
+                    Err(_) => bail!("{}", tun_timeout(dev, budget)),
                 }
             }
         }

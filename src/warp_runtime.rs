@@ -1155,6 +1155,7 @@ impl WarpService {
         };
         WarpOverview {
             enabled: settings.warp().enabled,
+            doh: false,
             ready,
             reason,
             need_tools,

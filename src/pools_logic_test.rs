@@ -1768,14 +1768,14 @@ fn outlier_apply_state_enforces_cap_and_panic() {
     let ejected = members.iter().filter(|member| member.ejected).count();
     assert_eq!(ejected, 3, "驱逐上限是成员的一半");
 
-    // panic：3 成员驱逐 2 个后健康不足一半，全体放开
+    // panic：6 成员驱逐 5 个后健康不足 25%，全体放开
     let mut runtime = PoolRuntimeState::new(POOL_MODE_OUTLIER, 5);
-    for host in ["a", "b"] {
+    for host in ["a", "b", "c", "d", "e"] {
         for _ in 0..POOL_OUTLIER_CONSECUTIVE {
             runtime.note_failure(host, now);
         }
     }
-    let mut members: Vec<PoolMember> = ["a", "b", "c"]
+    let mut members: Vec<PoolMember> = names
         .iter()
         .map(|host| up_member(host, Duration::ZERO))
         .collect();

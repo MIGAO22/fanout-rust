@@ -26,7 +26,7 @@ pub const POOL_OUTLIER_SR_MIN: f64 = 0.5;
 pub const POOL_OUTLIER_BASE_EJECT: Duration = Duration::from_secs(30);
 pub const POOL_OUTLIER_MAX_EJECT: Duration = Duration::from_secs(300);
 pub const POOL_OUTLIER_MAX_EJECT_PERCENT: u64 = 50;
-pub const POOL_OUTLIER_PANIC_PERCENT: u64 = 50;
+pub const POOL_OUTLIER_PANIC_PERCENT: u64 = 25;
 pub const POOL_OUTLIER_DECAY_SUCCESSES: u32 = 5;
 // The Rust UI already uses these two spellings. Accept them without rewriting
 // stored JSON, while treating them as the Go policies during selection.

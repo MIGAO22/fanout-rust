@@ -28,6 +28,20 @@ pub const WARP_KEEPALIVE: i32 = 25;
 pub const WARP_EXTRA_BUDGET: Duration = Duration::from_secs(12);
 pub const WARP_FRESH_AFTER: Duration = Duration::from_secs(3 * 60);
 
+/// WireGuard marks the outer packets it emits with this value, and a
+/// high-priority rule sends every marked packet to `WARP_OUTER_TABLE`, whose
+/// only route points at the host veth.
+///
+/// Without it the outer packets rely on the pinned endpoint `/32`. The kernel
+/// roams the peer endpoint to whatever source address an authenticated packet
+/// arrives from, so that pin goes stale: the outer packet then falls through
+/// to `default dev <wg>` or to the OpenVPN split routes and re-enters a tunnel
+/// forever, and the kernel crypto workers pin the CPU until the route is
+/// repaired by hand.
+pub const WARP_FWMARK: u32 = 0x464f;
+pub const WARP_OUTER_TABLE: u32 = 100;
+pub const WARP_OUTER_RULE_PRIORITY: u32 = 100;
+
 pub const WARP_KEY_STDIN: &str = "/proc/self/fd/0";
 pub const WARP_PROBE_DEV: &str = "foarpprobe";
 pub const WIREGUARD_PKG: &str = "wireguard-tools";
@@ -93,9 +107,13 @@ pub fn warp_key_file_name(dev: &str) -> String {
     format!("{dev}.wgkey")
 }
 
-/// Only `wg` reads the private key from this command's stdin.
+/// Only the `wg` command that points at `WARP_KEY_STDIN` reads the private key
+/// from stdin; feeding it to any other `wg` subcommand would write a secret to
+/// a pipe nobody reads.
 pub fn warp_key_for(command: &[String], private_key: &str) -> String {
-    if command.first().map(String::as_str) == Some("wg") {
+    if command.first().map(String::as_str) == Some("wg")
+        && command.iter().any(|token| token == WARP_KEY_STDIN)
+    {
         format!("{private_key}\n")
     } else {
         String::new()
@@ -522,6 +540,29 @@ pub struct WarpSetupInput {
 /// route. Otherwise WireGuard's outer packets are routed back into itself.
 pub fn warp_setup_cmds(input: &WarpSetupInput) -> Vec<Vec<String>> {
     let mut commands = Vec::new();
+    commands.push(vec![
+        "ip".to_string(),
+        "rule".to_string(),
+        "add".to_string(),
+        "fwmark".to_string(),
+        format!("{WARP_FWMARK:#x}"),
+        "table".to_string(),
+        WARP_OUTER_TABLE.to_string(),
+        "priority".to_string(),
+        WARP_OUTER_RULE_PRIORITY.to_string(),
+    ]);
+    commands.push(vec![
+        "ip".to_string(),
+        "route".to_string(),
+        "replace".to_string(),
+        "default".to_string(),
+        "via".to_string(),
+        input.veth_gw.clone(),
+        "dev".to_string(),
+        input.veth.clone(),
+        "table".to_string(),
+        WARP_OUTER_TABLE.to_string(),
+    ]);
     for ip in
         std::iter::once(input.endpoint.as_str()).chain(input.direct_ips.iter().map(String::as_str))
     {
@@ -571,6 +612,15 @@ pub fn warp_setup_cmds(input: &WarpSetupInput) -> Vec<Vec<String>> {
         "0.0.0.0/0".to_string(),
         "persistent-keepalive".to_string(),
         WARP_KEEPALIVE.to_string(),
+    ]);
+    // `fwmark` is a device option, so it cannot follow the `peer` keyword in the
+    // same command; `wg` would read it as a peer option and reject it.
+    commands.push(vec![
+        "wg".to_string(),
+        "set".to_string(),
+        input.dev.clone(),
+        "fwmark".to_string(),
+        format!("{WARP_FWMARK:#x}"),
     ]);
     commands.push(vec![
         "ip".to_string(),

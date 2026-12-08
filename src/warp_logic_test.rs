@@ -189,21 +189,29 @@ fn warp_setup_commands_order() {
         direct_ips: vec!["8.8.8.8".to_string()],
     };
     let commands = warp_setup_cmds(&input);
-    assert_eq!(commands.len(), 7);
+    assert_eq!(commands.len(), 10);
     assert_eq!(
         joined(&commands[0]),
-        "ip route replace 162.159.192.6/32 via 10.99.12.1 dev fop12"
+        "ip rule add fwmark 0x464f table 100 priority 100"
     );
     assert_eq!(
         joined(&commands[1]),
-        "ip route replace 8.8.8.8/32 via 10.99.12.1 dev fop12"
+        "ip route replace default via 10.99.12.1 dev fop12 table 100"
     );
     assert_eq!(
         joined(&commands[2]),
+        "ip route replace 162.159.192.6/32 via 10.99.12.1 dev fop12"
+    );
+    assert_eq!(
+        joined(&commands[3]),
+        "ip route replace 8.8.8.8/32 via 10.99.12.1 dev fop12"
+    );
+    assert_eq!(
+        joined(&commands[4]),
         "ip link add dev fow12 mtu 1420 type wireguard"
     );
-    assert_eq!(joined(&commands[3]), "ip addr add 172.16.0.2/32 dev fow12");
-    let wg_set = joined(&commands[4]);
+    assert_eq!(joined(&commands[5]), "ip addr add 172.16.0.2/32 dev fow12");
+    let wg_set = joined(&commands[6]);
     for wanted in [
         "private-key /proc/self/fd/0".to_string(),
         format!("peer {WARP_PEER_PUB}"),
@@ -218,8 +226,50 @@ fn warp_setup_commands_order() {
         assert!(!command.contains(".wgkey"));
         assert!(!command.contains("/var/lib/fanout"));
     }
-    assert_eq!(joined(&commands[5]), "ip link set dev fow12 up");
-    assert_eq!(joined(&commands[6]), "ip route replace default dev fow12");
+    assert_eq!(joined(&commands[7]), "wg set fow12 fwmark 0x464f");
+    assert_eq!(joined(&commands[8]), "ip link set dev fow12 up");
+    assert_eq!(joined(&commands[9]), "ip route replace default dev fow12");
+}
+
+#[test]
+fn outer_packets_are_pinned_to_the_host_before_the_device_exists() {
+    let input = WarpSetupInput {
+        dev: "fow12".to_string(),
+        peer_key: WARP_PEER_PUB.to_string(),
+        endpoint: "162.159.192.6".to_string(),
+        port: 2408,
+        tun_ip: "172.16.0.2".to_string(),
+        mtu: 1420,
+        veth_gw: "10.99.12.1".to_string(),
+        veth: "fop12".to_string(),
+        direct_ips: Vec::new(),
+    };
+    let commands = warp_setup_cmds(&input);
+    let rule_at = commands
+        .iter()
+        .position(|command| joined(command).starts_with("ip rule add fwmark"))
+        .expect("缺 fwmark 规则");
+    let table_at = commands
+        .iter()
+        .position(|command| joined(command).ends_with("table 100"))
+        .expect("缺外层流量专用表");
+    let device_at = commands
+        .iter()
+        .position(|command| joined(command).contains("type wireguard"))
+        .expect("缺设备创建");
+    let mark_at = commands
+        .iter()
+        .position(|command| joined(command) == "wg set fow12 fwmark 0x464f")
+        .expect("缺 fwmark 赋值");
+    let up_at = commands
+        .iter()
+        .position(|command| joined(command) == "ip link set dev fow12 up")
+        .expect("缺设备启动");
+    assert!(rule_at < device_at && table_at < device_at);
+    assert!(mark_at < up_at);
+    // `wg` reads everything after `peer` as peer options, so fwmark cannot be
+    // folded into the peer command.
+    assert!(!joined(&commands[mark_at]).contains("peer "));
 }
 
 #[test]
@@ -265,7 +315,7 @@ fn generic_options_never_follow_type() {
         }
     }
     assert_eq!(typed_commands, 1);
-    assert!(joined(&commands[2]).contains("mtu 1390 type wireguard"));
+    assert!(joined(&commands[4]).contains("mtu 1390 type wireguard"));
 }
 
 #[test]
@@ -397,10 +447,22 @@ fn warp_argv_never_doubles_the_program() {
 fn warp_key_only_goes_to_wg() {
     let private_key = "yA7EpL6HvcV6Y2s4Yz3Q4rBp7W8p3BpB9p8v2nB1F3U=";
     assert_eq!(
-        warp_key_for(&command(&["wg", "set", "fow1"]), private_key),
+        warp_key_for(
+            &command(&[
+                "wg",
+                "set",
+                "fow1",
+                "private-key",
+                WARP_KEY_STDIN,
+                "peer",
+                "peer-key",
+            ]),
+            private_key
+        ),
         format!("{private_key}\n")
     );
     for command in [
+        command(&["wg", "set", "fow1", "fwmark", "0x464f"]),
         command(&[
             "ip",
             "link",

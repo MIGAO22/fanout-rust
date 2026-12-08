@@ -14,6 +14,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
 use crate::{
@@ -74,7 +75,8 @@ impl Auth {
     }
 
     async fn check(&self, pw: &str) -> bool {
-        *self.password.lock().await == pw
+        let password = self.password.lock().await;
+        bool::from(password.as_bytes().ct_eq(pw.as_bytes()))
     }
 
     async fn blocked(&self, ip: &str) -> bool {

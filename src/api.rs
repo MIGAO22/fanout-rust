@@ -561,8 +561,12 @@ pub async fn warp_set(State(state): State<Arc<AppState>>, Query(q): Query<WarpQu
 }
 
 pub async fn stats(State(state): State<Arc<AppState>>) -> Response {
-    match crate::hoststats::read_host_stats(&state.dir) {
-        Ok(s) => Json(s).into_response(),
+    // read_host_stats 会为了采样 CPU 持锁睡眠几百毫秒，直接跑会把 tokio
+    // 工作线程堵住，单核机器上连带卡住所有 SOCKS 中继。
+    let dir = state.dir.clone();
+    match tokio::task::spawn_blocking(move || crate::hoststats::read_host_stats(&dir)).await {
+        Ok(Ok(s)) => Json(s).into_response(),
+        Ok(Err(e)) => internal(e),
         Err(e) => internal(e),
     }
 }

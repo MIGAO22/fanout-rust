@@ -431,7 +431,10 @@ pub async fn spawn_openvpn_in_netns(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        // systemd 只接受主进程的通知；子进程继承了 NOTIFY_SOCKET 之后，openvpn
+        // 每次发通知都会让 systemd 记一条告警。
+        .env_remove("NOTIFY_SOCKET");
     let child = start_tokio_command(&mut command).context("启动 openvpn 失败")?;
     OvpnProc::from_child(child).context("启动 openvpn 失败")
 }

@@ -1290,8 +1290,8 @@ fn combined_text(output: &Output) -> String {
 
 pub fn xui_arch_suffix() -> &'static str {
     match std::env::consts::ARCH {
-        "amd64" => "amd64",
-        "arm64" => "arm64",
+        "x86_64" | "amd64" => "amd64",
+        "aarch64" | "arm64" => "arm64",
         "arm" => "arm32",
         "s390x" => "s390x",
         arch => arch,
@@ -2235,7 +2235,7 @@ impl Panel for Native {
             links,
             listen: "0.0.0.0".into(),
             network: ib.net_or_tcp(),
-            tls: "none".into(),
+            tls: ib.security_or_none(),
         })
     }
 

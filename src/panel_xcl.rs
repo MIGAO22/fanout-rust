@@ -422,7 +422,9 @@ impl XCL {
         let bound = self.bound_inbounds(&cfg);
         let mut tags: Vec<_> = bound
             .into_iter()
-            .filter_map(|(tag, host)| (host == old_host).then_some(tag))
+            .filter_map(|(tag, host)| {
+                (host == old_host || host == sanitize_tag(old_host)).then_some(tag)
+            })
             .collect();
         tags.sort();
         if tags.is_empty() {

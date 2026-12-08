@@ -417,7 +417,9 @@ impl XUI {
         let tunnel = runtime
             .tunnels
             .iter()
-            .find(|tunnel| tunnel.node.hostname == hostname)
+            .find(|tunnel| {
+                tunnel.node.hostname == hostname || sanitize_tag(&tunnel.node.hostname) == hostname
+            })
             .ok_or_else(|| anyhow!("节点 {hostname} 没有运行中的隧道"))?;
         if tunnel.status != "up" {
             bail!("节点 {hostname} 的隧道还没连通（当前 {}）", tunnel.status);

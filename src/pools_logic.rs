@@ -35,6 +35,9 @@ pub const POOL_MODE_RACE: &str = "race";
 pub const POOL_MODE_STEADY: &str = "steadypick";
 /// 带宽优先：按实时速率挑最空闲的出口，同一目标钉住一条，滞环不抖。
 pub const POOL_MODE_THROUGHPUT: &str = "throughput";
+/// 择优竞速：只让带宽最优的几条出口参与竞速，避免黑洞出口让请求干等。
+pub const POOL_MODE_TOPRACE: &str = "toprace";
+const POOL_TOPRACE_WIDTH: usize = 2;
 /// 带宽优先的滞环：亲和出口的实时速率不超过「最空闲者 × 比例 + 底数」就继续用。
 const POOL_THROUGHPUT_STICKY_RATIO: u64 = 2;
 const POOL_THROUGHPUT_STICKY_FLOOR: u64 = 2_000_000;
@@ -130,6 +133,7 @@ pub fn canonical_pool_mode(mode: &str) -> Option<&'static str> {
         POOL_MODE_OUTLIER => Some(POOL_MODE_OUTLIER),
         POOL_MODE_STEADY => Some(POOL_MODE_STEADY),
         POOL_MODE_THROUGHPUT => Some(POOL_MODE_THROUGHPUT),
+        POOL_MODE_TOPRACE => Some(POOL_MODE_TOPRACE),
         _ => None,
     }
 }
@@ -599,6 +603,16 @@ impl PoolPolicy {
             return PoolChoice {
                 order: with_cold(&self.current),
                 concurrent: false,
+            };
+        }
+
+        if mode == Some(POOL_MODE_TOPRACE) {
+            let mut ranked: Vec<PoolMember> = available.clone();
+            ranked.sort_by_key(|member| throughput_key(member));
+            ranked.truncate(POOL_TOPRACE_WIDTH);
+            return PoolChoice {
+                order: ranked,
+                concurrent: true,
             };
         }
 

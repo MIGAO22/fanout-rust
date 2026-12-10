@@ -616,13 +616,13 @@ fn warp_off_changes_nothing() {
     );
 
     let (wg, tun, mssfix) = warp_path_mtu(true, 1500);
-    assert_eq!((wg, tun, mssfix), (1420, 1380, 1340));
+    assert_eq!((wg, tun, mssfix), (1420, 1320, 1280));
     assert!(mssfix < tun && tun < wg);
     let args = warp_openvpn_args(true, tun);
     assert!(args.contains(&"--route-nopull".to_string()));
     assert!(args
         .windows(2)
-        .any(|pair| pair[0] == "--tun-mtu" && pair[1] == "1380"));
+        .any(|pair| pair[0] == "--tun-mtu" && pair[1] == "1320"));
     assert_eq!(
         warp_budget(Duration::from_secs(45), true),
         Duration::from_secs(45) + WARP_EXTRA_BUDGET
@@ -831,14 +831,14 @@ fn warp_pull_filters_match_openvpn_syntax_and_version() {
 #[test]
 fn warp_mtu_follows_under_link() {
     let cases = [
-        (1500, 1420, 1380, 1340),
-        (1492, 1420, 1380, 1340),
-        (1450, 1390, 1350, 1310),
-        (1400, 1340, 1300, 1260),
-        (1300, 1280, 1240, 1200),
-        (0, 1420, 1380, 1340),
-        (-5, 1420, 1380, 1340),
-        (9000, 1420, 1380, 1340),
+        (1500, 1420, 1320, 1280),
+        (1492, 1420, 1320, 1280),
+        (1450, 1390, 1290, 1250),
+        (1400, 1340, 1240, 1200),
+        (1300, 1280, 1180, 1140),
+        (0, 1420, 1320, 1280),
+        (-5, 1420, 1320, 1280),
+        (9000, 1420, 1320, 1280),
     ];
     for (under, wanted_wg, wanted_tun, wanted_mssfix) in cases {
         let (wg, tun, mssfix) = warp_path_mtu(true, under);

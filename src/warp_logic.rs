@@ -341,7 +341,9 @@ pub fn warp_path_mtu(on: bool, under: i32) -> (i32, i32, i32) {
         under
     };
     let wg = (under - 60).clamp(1280, 1420);
-    let tun = wg - 40;
+    // openvpn 的外层包要整体塞进 wg 设备，CBC+HMAC 时封装开销接近 100 字节；只减 40
+    // 会让满载包超过 wg 的 MTU 被静默丢弃，而小包探测看不出来。
+    let tun = (wg - 100).max(1000);
     (wg, tun, tun - 40)
 }
 

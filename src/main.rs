@@ -91,21 +91,8 @@ fn print_help() {
     println!("fanout-rust v{VERSION}\n\n用法: fanout-rust [选项]\n\n  -dir <目录>      工作目录（默认 /var/lib/fanout）\n  -web <端口>      管理界面端口（默认 8899）\n  -max <数量>      最多同时运行的隧道数（默认 20）\n  -panel <模式>    3x-ui / native / xray-cf-lite\n  -ip <地址>       母机公网 IPv4\n  -version         显示版本\n  -h               显示帮助");
 }
 
-fn main() -> Result<()> {
-    // 单核机器上 tokio 默认只开一个工作线程，一次阻塞调用（升级、探测、写配置）
-    // 就会把所有 SOCKS 中继一起卡住，所以至少留两个。
-    let workers = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .max(2);
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .enable_all()
-        .build()?
-        .block_on(run())
-}
-
-async fn run() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     if std::env::var("FANOUT_LOG_FORMAT").as_deref() == Ok("json") {
@@ -181,6 +168,12 @@ async fn run() -> Result<()> {
         }),
         observability.clone(),
     );
+    // 看门狗要在恢复隧道之前就开始喂狗：恢复十几条隧道可能超过 WatchdogSec，
+    // 这期间没有心跳的话 systemd 会把刚启动的进程直接杀掉。
+    let watchdog_manager = manager.clone();
+    tokio::spawn(async move {
+        watchdog::watchdog_loop(watchdog_manager).await;
+    });
     let pools = Arc::new(pool_service::PoolService::new(dir.clone(), manager.clone()).await?);
     let panels = Arc::new(
         panel_runtime::PanelManager::with_mode(
@@ -211,10 +204,6 @@ async fn run() -> Result<()> {
     let health_pools = pools.clone();
     tokio::spawn(async move {
         health_manager.health_loop(health_warp, health_pools).await;
-    });
-    let watchdog_manager = manager.clone();
-    tokio::spawn(async move {
-        watchdog::watchdog_loop(watchdog_manager).await;
     });
     let session_manager = manager.clone();
     tokio::spawn(async move {

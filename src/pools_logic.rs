@@ -33,6 +33,11 @@ pub const POOL_OUTLIER_DECAY_SUCCESSES: u32 = 5;
 pub const POOL_MODE_LATENCY: &str = "latency";
 pub const POOL_MODE_RACE: &str = "race";
 pub const POOL_MODE_STEADY: &str = "steadypick";
+/// 带宽优先：按实时速率挑最空闲的出口，同一目标钉住一条，滞环不抖。
+pub const POOL_MODE_THROUGHPUT: &str = "throughput";
+/// 带宽优先的滞环：亲和出口的实时速率不超过「最空闲者 × 比例 + 底数」就继续用。
+const POOL_THROUGHPUT_STICKY_RATIO: u64 = 2;
+const POOL_THROUGHPUT_STICKY_FLOOR: u64 = 2_000_000;
 pub const GO_POOL_MODES: &[&str] = &[
     POOL_MODE_SINGLE,
     POOL_MODE_ROUND_ROBIN,
@@ -124,12 +129,25 @@ pub fn canonical_pool_mode(mode: &str) -> Option<&'static str> {
         POOL_MODE_STABLE => Some(POOL_MODE_STABLE),
         POOL_MODE_OUTLIER => Some(POOL_MODE_OUTLIER),
         POOL_MODE_STEADY => Some(POOL_MODE_STEADY),
+        POOL_MODE_THROUGHPUT => Some(POOL_MODE_THROUGHPUT),
         _ => None,
     }
 }
 
 pub fn valid_pool_mode(mode: &str) -> bool {
     canonical_pool_mode(mode).is_some()
+}
+
+/// 带宽优先的排序键：先看是否被驱逐，再看实时速率和连接数，最后才看延迟。
+fn throughput_key(member: &PoolMember) -> (bool, u64, u64, bool, Duration, String) {
+    (
+        member.ejected,
+        member.bps,
+        member.connections,
+        member.latency.is_zero(),
+        member.latency,
+        member.host.clone(),
+    )
 }
 
 impl Pool {
@@ -584,6 +602,18 @@ impl PoolPolicy {
             };
         }
 
+        if mode == Some(POOL_MODE_THROUGHPUT) {
+            let mut ranked: Vec<PoolMember> = available.clone();
+            ranked.sort_by_key(|member| throughput_key(member));
+            let chosen = self.pick_throughput(target, &ranked);
+            let mut order = put_first(&ranked, &chosen);
+            order.extend(cold.iter().cloned());
+            return PoolChoice {
+                order,
+                concurrent: false,
+            };
+        }
+
         if mode == Some(POOL_MODE_BALANCE) {
             let chosen = self.pick_balance(target, &available);
             return PoolChoice {
@@ -613,6 +643,29 @@ impl PoolPolicy {
             order: with_cold(&chosen),
             concurrent: false,
         }
+    }
+
+    /// 带宽优先：同一目标钉住一条出口，只要它的实时速率没明显超过最空闲的那条就
+    /// 继续用，避免因为一点波动换出口。
+    fn pick_throughput(&mut self, target: &str, ranked: &[PoolMember]) -> String {
+        let lightest = ranked.first().map(|member| member.bps).unwrap_or(0);
+        if let Some(host) = self.affinity.get(target).cloned() {
+            if let Some(member) = member_of(ranked, &host) {
+                let limit = lightest
+                    .saturating_mul(POOL_THROUGHPUT_STICKY_RATIO)
+                    .saturating_add(POOL_THROUGHPUT_STICKY_FLOOR);
+                if !member.ejected && member.bps <= limit {
+                    return host;
+                }
+            }
+            self.affinity.remove(target);
+        }
+        let chosen = ranked
+            .first()
+            .map(|member| member.host.clone())
+            .unwrap_or_default();
+        self.bind(target, &chosen);
+        chosen
     }
 
     fn pick_balance(&mut self, target: &str, available: &[PoolMember]) -> String {

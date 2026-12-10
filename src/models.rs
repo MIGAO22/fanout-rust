@@ -457,6 +457,7 @@ pub const POOL_MODES: &[&str] = &[
     "stable",
     "outlier",
     "steadypick",
+    "throughput",
 ];
 pub const POOL_DEFAULT_RR_STEP: usize = 5;
 pub const POOL_MAX_HOSTS: usize = 32;
@@ -471,6 +472,7 @@ pub fn pool_mode_label(mode: &str) -> &'static str {
         "stable" => "稳定模式",
         "outlier" => "Envoy 式离群检测",
         "steadypick" => "稳态择优",
+        "throughput" => "带宽优先",
         _ => "",
     }
 }
@@ -484,6 +486,7 @@ pub fn pool_mode_desc(mode: &str) -> &'static str {
         "stable" => "咬住当前出口，备选持续预检；切换前强验证，通过后原子切换，已有连接不中断",
         "outlier" => "连续失败 3 次或窗口成功率 <50% 的出口按 30 秒起指数退避驱逐（上限 5 分钟、最多一半）；健康不足 25% 时全体放开，新连接走未驱逐里延迟最低的一条",
         "steadypick" => "P95 质量分 + PID 权重双随机择优，滞环判状态、断路器隔离故障，带并发配额与驱逐保底",
+        "throughput" => "按实时速率挑最空闲的出口（延迟只做兜底），同一目标钉住一条；滞环不抖、不并发",
         _ => "",
     }
 }

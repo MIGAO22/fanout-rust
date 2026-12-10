@@ -341,9 +341,9 @@ pub fn warp_path_mtu(on: bool, under: i32) -> (i32, i32, i32) {
         under
     };
     let wg = (under - 60).clamp(1280, 1420);
-    // openvpn 的外层包要整体塞进 wg 设备，CBC+HMAC 时封装开销接近 100 字节；只减 40
-    // 会让满载包超过 wg 的 MTU 被静默丢弃，而小包探测看不出来。
-    let tun = (wg - 100).max(1000);
+    // openvpn 的外层包要整体塞进 wg 设备。实测 AES-256-CBC+SHA1 下内层 1288 字节能通、
+    // 1308 字节被丢，也就是外层开销在 112~132 字节；预留 140 才稳。
+    let tun = (wg - 140).max(1000);
     (wg, tun, tun - 40)
 }
 

@@ -451,6 +451,10 @@ where
     }
 }
 
+/// 单次写入超过这个时间还没完成，就判定这条方向停滞：对端黑洞或接收窗口一直不排空。
+/// 只卡写入，不卡空闲连接——没有数据在途时不会触发。
+const RELAY_WRITE_STALL: Duration = Duration::from_secs(30);
+
 async fn copy_relay_direction<R, W>(
     mut reader: R,
     mut writer: W,
@@ -467,7 +471,15 @@ where
         if count == 0 {
             return Ok(());
         }
-        writer.write_all(&buffer[..count]).await?;
+        match tokio::time::timeout(RELAY_WRITE_STALL, writer.write_all(&buffer[..count])).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "中继写入停滞，对端无响应",
+                ));
+            }
+        }
         if let Some(traffic) = traffic {
             if up {
                 traffic.add_up(count);

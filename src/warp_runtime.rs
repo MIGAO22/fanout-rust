@@ -952,6 +952,54 @@ impl WarpService {
         Ok(a)
     }
 
+    /// 只挂 WARP、不起 openvpn 的命名空间：流量从 Cloudflare 出口，不经过任何
+    /// VPN Gate 公共节点。明文流量绕开公共节点时用。
+    pub async fn setup_transit(&self, ns: &Netns) -> Result<WarpAccount> {
+        let settings = self.settings.read().await.clone();
+        let version = settings
+            .warp()
+            .client_version
+            .unwrap_or_else(|| WARP_CLIENT_VERSION.into());
+        let a = self.ensure(ns.slot, &version).await?;
+        let mtu = warp_path_mtu(true, 1500).0;
+        let cmds = warp_setup_cmds(&WarpSetupInput {
+            dev: a.dev_name(&self.instance.tag),
+            peer_key: a.peer_key.clone(),
+            endpoint: a.endpoint.clone(),
+            port: a.port,
+            tun_ip: a.tun_ip.clone(),
+            mtu,
+            veth_gw: ns.gateway(),
+            veth: ns.peer(),
+            direct_ips: Vec::new(),
+        });
+        let private_key = Arc::new(a.priv_key.clone());
+        let mut routes = Vec::new();
+        let mut ordered = Vec::new();
+        for command in cmds {
+            if command.first().map(String::as_str) == Some("ip")
+                && command.get(1).map(String::as_str) == Some("route")
+                && command.get(3).is_some_and(|target| target.ends_with("/32"))
+            {
+                routes.push(command);
+            } else {
+                ordered.push(command);
+            }
+        }
+        for result in futures::future::join_all(routes.into_iter().map(|command| {
+            let private_key = private_key.clone();
+            async move { run_warp(ns, &command, &private_key).await }
+        }))
+        .await
+        {
+            result?;
+        }
+        for command in ordered {
+            run_warp(ns, &command, &private_key).await?;
+        }
+        Ok(a)
+    }
+
     pub async fn split(&self, ns: &Netns, node: &Node, a: &WarpAccount) -> Result<()> {
         let commands = warp_split_cmds(
             &a.dev_name(&self.instance.tag),

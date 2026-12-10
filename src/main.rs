@@ -157,7 +157,8 @@ async fn main() -> Result<()> {
     let jobs = jobs::JobStore::new();
     let manager = manager::Manager::new(
         dir.clone(),
-        args.max.unwrap_or(20),
+        // 槽位 250 留给明文流量专用的 WARP 命名空间，隧道数不能占到它。
+        args.max.unwrap_or(20).clamp(1, 200),
         settings.clone(),
         jobs,
         Arc::new(tunnel_runtime::LinuxTunnelFactory {

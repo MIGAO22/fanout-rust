@@ -187,6 +187,16 @@ pub struct ConnSettings {
     /// 只保留 ipi6 判定为「家庭宽带 + 原生 IP + 单播 IP」的出口。
     #[serde(default)]
     pub ip_quality_strict: bool,
+    /// 明文流量（端口见 `tunnel_runtime::PLAINTEXT_PORTS`）不交给 VPN Gate 公共节点。
+    #[serde(default)]
+    pub plaintext_escape: bool,
+    /// 明文流量去向：`direct` 走 VPS 直连，`warp` 交给 WARP。
+    #[serde(default = "default_plaintext_escape_mode")]
+    pub plaintext_escape_mode: String,
+}
+
+fn default_plaintext_escape_mode() -> String {
+    "direct".to_string()
 }
 
 impl WebSettings {
@@ -328,6 +338,8 @@ impl ConnSettings {
             switch_cooldown_secs: default_switch_cooldown_secs(),
             node_quarantine_secs: default_node_quarantine_secs(),
             ip_quality_strict: false,
+            plaintext_escape: false,
+            plaintext_escape_mode: default_plaintext_escape_mode(),
         }
     }
 }

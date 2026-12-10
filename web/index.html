@@ -1295,6 +1295,18 @@ html[data-theme="dark"] .scr{background:rgba(0,0,0,.62)}
                 必须同时是「家庭宽带 + 原生 IP + 单播 IP」才保留；判成机房/商业/任播等类型的出口会被剔除并自动换节点，
                 新出口建好后再复检，直到全部达标。检测服务连不上时保留现有出口，不会误删。</div>
               <div class="divider"></div>
+              <label class="sw"><input type="checkbox" id="setPlaintextEscape"><span class="track"></span>
+                <span>明文流量绕开公共节点</span></label>
+              <div class="hint" id="setPlaintextHint">打开后，访问明文网站（端口 80）时不再把数据交给 VPN Gate 公共节点，
+                志愿者日志里就看不到完整网址和内容。关闭则照旧走出口节点。</div>
+              <div class="field" id="setPlaintextModeBox" hidden>
+                <label>明文流量去向</label>
+                <select class="inp" id="setPlaintextMode">
+                  <option value="direct">VPS 直连发出</option>
+                  <option value="warp">交给 WARP 发出</option>
+                </select>
+              </div>
+              <div class="divider"></div>
               <div class="field">
                 <label>挑节点排序</label>
                 <select class="inp" id="setScoreMode">

@@ -277,16 +277,133 @@ fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 明文端口：这些端口上的流量不交给 VPN Gate 公共节点。
+pub const PLAINTEXT_PORTS: &[u16] = &[80];
+
+/// 明文流量专用的 WARP 命名空间占用的槽位，全进程只建一个。
+const TRANSIT_SLOT: usize = 250;
+
+fn is_plaintext_port(port: u16) -> bool {
+    PLAINTEXT_PORTS.contains(&port)
+}
+
+/// 建好只挂 WARP、不起 openvpn 的命名空间，流量从 Cloudflare 出口；已存在就复用。
+async fn ensure_transit(instance: &Instance, warp: &WarpService) -> Result<NetnsDialer> {
+    static CELL: OnceLock<Mutex<Option<NetnsDialer>>> = OnceLock::new();
+    let cell = CELL.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().await;
+    if let Some(dialer) = guard.as_ref() {
+        return Ok(dialer.clone());
+    }
+    let netns = Netns::new(instance.clone(), TRANSIT_SLOT);
+    netns.setup(&["8.8.8.8".to_string()])?;
+    if let Err(error) = warp.setup_transit(&netns).await {
+        netns.teardown();
+        return Err(error);
+    }
+    let dialer = NetnsDialer::new(netns.name());
+    *guard = Some(dialer.clone());
+    Ok(dialer)
+}
+
 pub struct NetnsSocksDialer {
     dialer: NetnsDialer,
     traffic: Arc<TrafficCounters>,
     settings: Arc<RwLock<WebSettings>>,
+    instance: Instance,
+    warp: Option<Arc<WarpService>>,
+}
+
+impl NetnsSocksDialer {
+    /// 明文流量按设置走 VPS 直连，或走只挂 WARP 的专用命名空间。
+    async fn dial_plaintext(
+        &self,
+        network: DialNetwork,
+        addr: &str,
+        doh: bool,
+        mode: &str,
+    ) -> Result<DialSocket> {
+        if mode == "warp" {
+            let warp = self
+                .warp
+                .as_ref()
+                .ok_or_else(|| anyhow!("明文流量交给 WARP 需要 WARP 服务已加载"))?;
+            let transit = ensure_transit(&self.instance, warp).await?;
+            let targets = resolve_ipv4_targets(&transit, addr, doh).await?;
+            if network == DialNetwork::Udp {
+                let target = targets
+                    .first()
+                    .copied()
+                    .ok_or_else(|| anyhow!("目标 {addr} 没有 IPv4 地址"))?;
+                return transit
+                    .dial_udp(target)
+                    .await
+                    .map(DialSocket::Udp)
+                    .map_err(Into::into);
+            }
+            let mut last_error = None;
+            for target in targets {
+                match transit.dial_tcp(target).await {
+                    Ok(stream) => return Ok(DialSocket::Tcp(stream)),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            return Err(last_error.unwrap_or_else(|| anyhow!("目标 {addr} 没有 IPv4 地址")));
+        }
+        let (host, port_text) = addr
+            .rsplit_once(':')
+            .ok_or_else(|| anyhow!("目标地址格式错误: {addr}"))?;
+        let port: u16 = port_text
+            .parse()
+            .map_err(|_| anyhow!("目标端口无效: {addr}"))?;
+        let targets: Vec<SocketAddr> = if let Ok(ip) = host.parse::<Ipv4Addr>() {
+            vec![SocketAddr::from((ip, port))]
+        } else if doh {
+            doh_resolve(host, port).await?
+        } else {
+            tokio::net::lookup_host((host, port))
+                .await?
+                .filter(|address| address.is_ipv4())
+                .collect()
+        };
+        if network == DialNetwork::Udp {
+            let target = targets
+                .first()
+                .copied()
+                .ok_or_else(|| anyhow!("目标 {addr} 没有 IPv4 地址"))?;
+            let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+            socket.connect(target).await?;
+            return Ok(DialSocket::Udp(socket));
+        }
+        let mut last_error = None;
+        for target in targets {
+            match tokio::net::TcpStream::connect(target).await {
+                Ok(stream) => return Ok(DialSocket::Tcp(stream)),
+                Err(error) => last_error = Some(anyhow!(error)),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("目标 {addr} 没有 IPv4 地址")))
+    }
 }
 
 #[async_trait]
 impl SocksDialer for NetnsSocksDialer {
     async fn dial(&self, network: DialNetwork, addr: &str) -> Result<DialSocket> {
-        let doh = self.settings.read().await.dns.doh;
+        let (doh, escape, mode) = {
+            let settings = self.settings.read().await;
+            (
+                settings.dns.doh,
+                settings.conn.plaintext_escape,
+                settings.conn.plaintext_escape_mode.clone(),
+            )
+        };
+        let port = addr
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            .unwrap_or(0);
+        if escape && is_plaintext_port(port) {
+            return self.dial_plaintext(network, addr, doh, &mode).await;
+        }
         let targets = resolve_ipv4_targets(&self.dialer, addr, doh).await?;
         if network == DialNetwork::Udp {
             let target = targets
@@ -432,6 +549,8 @@ impl LinuxTunnelRuntime {
             dialer: NetnsDialer::new(ns),
             traffic: self.traffic.clone(),
             settings: Arc::clone(&self.settings),
+            instance: self.instance.clone(),
+            warp: self.warp.clone(),
         });
         let cred = self.cred.clone();
         let accepting = Arc::new(AtomicBool::new(true));
@@ -782,6 +901,8 @@ impl TunnelRuntime for LinuxTunnelRuntime {
                     dialer: NetnsDialer::new(self.netns.name()),
                     traffic: self.traffic.clone(),
                     settings: Arc::clone(&self.settings),
+                    instance: self.instance.clone(),
+                    warp: self.warp.clone(),
                 })
             })
             .clone()
@@ -879,6 +1000,14 @@ pub fn has_default_route(output: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_listed_ports_count_as_plaintext() {
+        assert!(is_plaintext_port(80));
+        assert!(!is_plaintext_port(443));
+        assert!(!is_plaintext_port(8080));
+        assert!(!is_plaintext_port(0));
+    }
 
     #[tokio::test]
     async fn numeric_targets_skip_dns_and_reject_bad_ports() {

@@ -2038,6 +2038,11 @@ function getV(id, dflt){
   return isFinite(n) ? n : dflt;
 }
 
+function syncPlaintextMode(){
+  const box = $('#setPlaintextModeBox');
+  if(box) box.hidden = !$('#setPlaintextEscape').checked;
+}
+
 async function loadSettingsPage(){
   $('#setPw').value = '';
   $('#setPath').value = '';
@@ -2073,6 +2078,10 @@ async function loadSettingsPage(){
     $('#setAeadOnly').checked = !!c.aead_only;
     $('#setSmartSelection').checked = c.smart_selection !== false;
     $('#setIpQualityStrict').checked = !!c.ip_quality_strict;
+    $('#setPlaintextEscape').checked = !!c.plaintext_escape;
+    $('#setPlaintextMode').value = c.plaintext_escape_mode === 'warp' ? 'warp' : 'direct';
+    $('#setPlaintextEscape').onchange = syncPlaintextMode;
+    syncPlaintextMode();
     setV('#setMinDwell', c.min_dwell_secs ?? DEF.min_dwell_secs);
     setV('#setSwitchCooldown', c.switch_cooldown_secs ?? DEF.switch_cooldown_secs);
     setV('#setNodeQuarantine', c.node_quarantine_secs ?? DEF.node_quarantine_secs);
@@ -2516,6 +2525,8 @@ $('#setSave').onclick = async e => {
     switch_cooldown_secs: getV('#setSwitchCooldown', DEF.switch_cooldown_secs),
     node_quarantine_secs: getV('#setNodeQuarantine', DEF.node_quarantine_secs),
     ip_quality_strict:  $('#setIpQualityStrict').checked,
+    plaintext_escape:  $('#setPlaintextEscape').checked,
+    plaintext_escape_mode: $('#setPlaintextMode').value,
   };
   body.warp_pool = {
     enabled: $('#setWarpPoolEnabled').checked,

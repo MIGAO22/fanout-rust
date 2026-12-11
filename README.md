@@ -2,7 +2,7 @@
 
 [fanout](https://github.com/MIGAO22/fanout) 的 Rust 全量重构版：把 VPN Gate 的公共 OpenVPN 节点转换成本地 SOCKS5 出口，并可选择叠加 Cloudflare WARP。前端、工作目录和主要操作方式与 Go 版保持兼容。
 
-稳定版：[v1.2.12](https://github.com/MIGAO22/fanout-rust/releases/tag/v1.2.12)
+稳定版：[v1.2.38](https://github.com/MIGAO22/fanout-rust/releases/tag/v1.2.38)
 
 历史测试版：[Releases](https://github.com/MIGAO22/fanout-rust/releases)
 
@@ -75,7 +75,7 @@ PanelManager
 
 ### 进程级看门狗
 
-systemd 部署时单元内置 `WatchdogSec=30`：fanout 每轮健康巡检完成才向 `NOTIFY_SOCKET` 喂 `WATCHDOG=1`。控制环停摆超过宽限（默认 90 秒）后停止喂狗，systemd 会强杀并重启进程（`Restart=always`，`StartLimitIntervalSec=300/Burst=10` 防重启风暴）——即便进程“假活”不退出，也能被独立监督者拉活。开关在「设置与连接 → 内置客户端」下方的「进程级看门狗」卡片：关闭后仅保留纯心跳（进程活着即可），巡检停摆不触发重启；改动 10 秒内生效。OpenRC 下无此机制，靠 init 自带守护。
+systemd 部署时单元内置 `WatchdogSec=30`：fanout 每轮健康巡检完成才向 `NOTIFY_SOCKET` 喂 `WATCHDOG=1`。控制环停摆超过宽限后停止喂狗，systemd 会强杀并重启进程（`Restart=always`，`StartLimitIntervalSec=300/Burst=10` 防重启风暴）——即便进程“假活”不退出，也能被独立监督者拉活。宽限由巡检配置推导：`max(间隔×3+30, 间隔+单轮巡检预算+30, 90 秒)`，其中单轮预算为 `max(health_timeout×10, 180 秒)`，默认约 220 秒——覆盖一整轮合法慢巡检（如大量握手超时），不会把预算内的巡检误判成停摆。开关在「设置与连接 → 内置客户端」下方的「进程级看门狗」卡片：关闭后仅保留纯心跳（进程活着即可），巡检停摆不触发重启；改动 10 秒内生效。OpenRC 下无此机制，靠 init 自带守护。
 
 Ubuntu / Debian 常见依赖：
 

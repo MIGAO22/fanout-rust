@@ -18,9 +18,15 @@ use crate::manager::Manager;
 const PING_INTERVAL: Duration = Duration::from_secs(10);
 const STALE_FLOOR: Duration = Duration::from_secs(90);
 
-/// 巡检心跳允许落后的上限：健康间隔越慢，允许的落后越久。
-pub fn stale_limit(health_interval_secs: u64) -> Duration {
-    Duration::from_secs(health_interval_secs.saturating_mul(3).saturating_add(30)).max(STALE_FLOOR)
+/// 巡检心跳允许落后的上限：至少覆盖「一个巡检间隔 + 单轮巡检预算」再加
+/// 一个喂狗周期的余量。预算取自健康巡检的硬上限，慢巡检（预算内）不会被误判成停摆。
+pub fn stale_limit(health_interval_secs: u64, health_timeout_secs: u64) -> Duration {
+    let pass = crate::manager::health_pass_budget_secs(health_timeout_secs);
+    Duration::from_secs(health_interval_secs.saturating_mul(3).saturating_add(30))
+        .max(Duration::from_secs(
+            health_interval_secs.saturating_add(pass).saturating_add(30),
+        ))
+        .max(STALE_FLOOR)
 }
 
 pub struct Watchdog {
@@ -84,7 +90,7 @@ pub async fn watchdog_loop(manager: Arc<Manager>) {
         let fresh = if !enabled {
             true
         } else {
-            let stale = stale_limit(interval);
+            let stale = stale_limit(interval, settings.conn.health_timeout);
             // 首轮巡检完成前给足启动宽限（interval + stale），之后按心跳新鲜度喂狗。
             if beats == 0 {
                 started.elapsed() <= stale + Duration::from_secs(interval)
@@ -109,9 +115,19 @@ mod tests {
 
     #[test]
     fn stale_limit_follows_interval_with_floor() {
-        assert_eq!(stale_limit(10), Duration::from_secs(90));
-        assert_eq!(stale_limit(2), Duration::from_secs(90));
-        assert_eq!(stale_limit(60), Duration::from_secs(210));
-        assert_eq!(stale_limit(3600), Duration::from_secs(10_830));
+        assert_eq!(stale_limit(10, 6), Duration::from_secs(220));
+        assert_eq!(stale_limit(2, 6), Duration::from_secs(212));
+        assert_eq!(stale_limit(60, 6), Duration::from_secs(270));
+        assert_eq!(stale_limit(3600, 60), Duration::from_secs(10_830));
+    }
+
+    #[test]
+    fn stale_limit_covers_full_health_cycle() {
+        let stale = stale_limit(10, 6);
+        let cycle = Duration::from_secs(10 + crate::manager::health_pass_budget_secs(6));
+        assert!(
+            stale > cycle,
+            "看门狗宽限必须覆盖一个完整巡检周期: stale={stale:?} cycle={cycle:?}"
+        );
     }
 }

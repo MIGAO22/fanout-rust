@@ -1403,12 +1403,7 @@ impl Manager {
             tokio::time::sleep(Duration::from_secs(s.conn.health_interval)).await;
             // 单轮巡检必须有硬上限：任何锁等待或子探针挂起都不能让巡检整体停摆，
             // 否则掉线的隧道永远不会被重连，稳定模式也就永远拿不到出口。
-            let budget = Duration::from_secs(
-                s.conn
-                    .health_timeout
-                    .saturating_mul(10)
-                    .max(HEALTH_PASS_MIN_SECS),
-            );
+            let budget = Duration::from_secs(health_pass_budget_secs(s.conn.health_timeout));
             let pass = self.health_pass(&warp, &pools, &mut fails, &mut warp_fail_since);
             if tokio::time::timeout(budget, pass).await.is_err() {
                 tracing::warn!(
@@ -1627,6 +1622,14 @@ impl Manager {
 const HEALTH_PASS_MIN_SECS: u64 = 180;
 const HEALTH_PROBE_MIN_SECS: u64 = 60;
 const WARP_PRUNE_LIMIT: Duration = Duration::from_secs(60);
+
+/// 单轮健康巡检的硬上限（秒）。巡检循环和进程级看门狗共用，
+/// 看门狗宽限必须覆盖「巡检间隔 + 本上限」，否则合法的慢巡检会被误杀。
+pub(crate) fn health_pass_budget_secs(health_timeout_secs: u64) -> u64 {
+    health_timeout_secs
+        .saturating_mul(10)
+        .max(HEALTH_PASS_MIN_SECS)
+}
 
 /// 双跳的第二跳：优先不同国家、其次不同主机；找不到返回 None。
 fn chain_peer<'a>(node: &Node, pool: &'a [Node]) -> Option<&'a Node> {

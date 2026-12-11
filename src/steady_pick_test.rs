@@ -185,6 +185,35 @@ fn ejection_cap_and_min_available_never_empty_the_pool() {
 }
 
 #[test]
+fn repeated_picks_do_not_repeat_ejection_capped_audit() {
+    let mut cfg = breaker_config();
+    cfg.max_ejection_percent = 25.0;
+    cfg.min_available = 2;
+    let mut pick = SteadyPick::new(cfg);
+    let now = Instant::now();
+    let members: Vec<PoolMember> = ["a", "b", "c", "d"]
+        .iter()
+        .map(|host| member(host))
+        .collect();
+    for host in ["a", "b", "c", "d"] {
+        healthy_history(&mut pick, host, now);
+    }
+    for host in ["a", "b", "c", "d"] {
+        feed(&mut pick, host, 3, SteadySample::failure(true), now);
+    }
+
+    for _ in 0..5 {
+        pick.pick(&members, now);
+    }
+    let capped = pick
+        .events()
+        .iter()
+        .filter(|event| event.kind == "ejection_capped")
+        .count();
+    assert_eq!(capped, 3, "重复 pick 不应重复记录 ejection_capped");
+}
+
+#[test]
 fn pid_weight_rises_slowly_falls_quickly_and_stays_bounded() {
     let mut cfg = fast_config(0.9);
     cfg.target_score = 95.0;

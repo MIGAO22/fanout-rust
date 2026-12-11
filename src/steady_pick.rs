@@ -587,12 +587,22 @@ struct LinkInfo {
     cooling: bool,
 }
 
+/// 驱逐上限裁剪的决策指纹：只有 open_count/allowed 或被裁剪的 host 集合
+/// 变化时才重新记审计，避免稳态下每次 pick 都刷重复日志。
+#[derive(Clone, Debug, PartialEq)]
+struct CapMemo {
+    open_count: usize,
+    allowed: usize,
+    hosts: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SteadyPick {
     cfg: SteadyConfig,
     links: HashMap<String, Link>,
     rng: SplitMix64,
     audit: VecDeque<SteadyEvent>,
+    cap_memo: Option<CapMemo>,
 }
 
 impl SteadyPick {
@@ -605,6 +615,7 @@ impl SteadyPick {
             links: HashMap::new(),
             rng,
             audit: VecDeque::new(),
+            cap_memo: None,
         }
     }
 
@@ -801,6 +812,7 @@ impl SteadyPick {
         let floor_cap = total.saturating_sub(cfg.min_available.max(1));
         let allowed_open = percent_cap.min(floor_cap);
         let mut un_eject = vec![false; infos.len()];
+        let mut capped_hosts: Vec<String> = Vec::new();
         if open_count > allowed_open {
             let mut candidates: Vec<usize> = (0..infos.len())
                 .filter(|&index| infos[index].breaker_open)
@@ -813,12 +825,30 @@ impl SteadyPick {
             });
             for &index in candidates.iter().take(open_count - allowed_open) {
                 un_eject[index] = true;
-                events.push((
-                    infos[index].host.clone(),
-                    "ejection_capped",
-                    format!("open_count={open_count}"),
-                    format!("allowed={allowed_open}"),
-                ));
+                capped_hosts.push(infos[index].host.clone());
+            }
+        }
+        capped_hosts.sort_unstable();
+        // 稳态下 pick 每次都会算出同样的 cap 结果，审计只在决策变化时记录，
+        // 否则每次拨号都会为所有被 cap 的 host 重复刷日志。
+        if capped_hosts.is_empty() {
+            self.cap_memo = None;
+        } else {
+            let memo = CapMemo {
+                open_count,
+                allowed: allowed_open,
+                hosts: capped_hosts.clone(),
+            };
+            if self.cap_memo.as_ref() != Some(&memo) {
+                for host in capped_hosts {
+                    events.push((
+                        host,
+                        "ejection_capped",
+                        format!("open_count={open_count}"),
+                        format!("allowed={allowed_open}"),
+                    ));
+                }
+                self.cap_memo = Some(memo);
             }
         }
 

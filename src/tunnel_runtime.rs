@@ -50,10 +50,11 @@ const EXIT_IP_ORACLES: &[&str] = &[
     "http://ipecho.net/plain",
 ];
 /// 把 `http://host/path` 拆成 (host, path)，只接受明文 http。
+/// 用 `find` 而不是 `split_once`，否则前导斜杠会被吃掉，请求行变成非法的 `GET ip HTTP/1.0`。
 fn split_oracle(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("http://")?;
-    match rest.split_once('/') {
-        Some((host, path)) => Some((host, if path.is_empty() { "/" } else { path })),
+    match rest.find('/') {
+        Some(at) => Some((&rest[..at], &rest[at..])),
         None => Some((rest, "/")),
     }
 }

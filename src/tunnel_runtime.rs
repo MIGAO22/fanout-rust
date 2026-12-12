@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     sync::{watch, Mutex, RwLock},
     time::sleep,
@@ -48,6 +49,38 @@ const EXIT_IP_ORACLES: &[&str] = &[
     "http://ifconfig.me/ip",
     "http://ipecho.net/plain",
 ];
+/// 把 `http://host/path` 拆成 (host, path)，只接受明文 http。
+fn split_oracle(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("http://")?;
+    match rest.split_once('/') {
+        Some((host, path)) => Some((host, if path.is_empty() { "/" } else { path })),
+        None => Some((rest, "/")),
+    }
+}
+
+/// 在指定网络命名空间里做一次明文 HTTP/1.0 GET，取响应体里的 IPv4。
+/// 替代 `ip netns exec <ns> curl ...`：后者每轮每条隧道都要 fork 两个进程、
+/// 加载 CA bundle 并做完整握手，在单核低配机器上是最大的探测开销。
+async fn probe_http_in_netns(namespace: &str, host: &str, path: &str) -> Option<Ipv4Addr> {
+    let dialer = NetnsDialer::new(namespace);
+    let mut stream = dialer.dial_tcp_host(host.to_string(), 80).await.ok()?;
+    let request = format!(
+        "GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut body = Vec::new();
+    stream.read_to_end(&mut body).await.ok()?;
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let payload = text.rsplit("\r\n\r\n").next().unwrap_or("");
+    payload
+        .trim()
+        .lines()
+        .next()?
+        .trim()
+        .parse::<Ipv4Addr>()
+        .ok()
+}
+
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 const DNS_CACHE_LIMIT: usize = 4096;
 
@@ -851,6 +884,34 @@ impl TunnelRuntime for LinuxTunnelRuntime {
             .saturating_mul(2);
         let deadline = std::time::Instant::now() + Duration::from_secs(timeout);
         let mut reason = "没有可用探测源".to_string();
+        // 先走进程内 HTTP 探测；拿不到再退回原来的 curl 子进程路径。
+        for url in EXIT_IP_ORACLES {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                reason = "探测超时".into();
+                break;
+            }
+            let Some((host, path)) = split_oracle(url) else {
+                continue;
+            };
+            match tokio::time::timeout(left, probe_http_in_netns(&self.netns.name(), host, path))
+                .await
+            {
+                Ok(Some(v4)) => {
+                    let ip = v4.to_string();
+                    if self.settings.read().await.warp().enabled && warp_exit_is_transit_only(&ip) {
+                        reason = format!("出口只走到了 Cloudflare 中转（{ip}），没走节点");
+                        continue;
+                    }
+                    return Ok(ip);
+                }
+                Ok(None) => reason = format!("进程内探测 {host} 没有拿到 IPv4"),
+                Err(_) => {
+                    reason = "探测超时".into();
+                    break;
+                }
+            }
+        }
         for url in EXIT_IP_ORACLES {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
@@ -1007,6 +1068,19 @@ mod tests {
         assert!(!is_plaintext_port(443));
         assert!(!is_plaintext_port(8080));
         assert!(!is_plaintext_port(0));
+    }
+
+    #[test]
+    fn oracle_urls_split_into_host_and_path() {
+        assert_eq!(
+            split_oracle("http://api.ipify.org"),
+            Some(("api.ipify.org", "/"))
+        );
+        assert_eq!(
+            split_oracle("http://ifconfig.me/ip"),
+            Some(("ifconfig.me", "/ip"))
+        );
+        assert_eq!(split_oracle("https://api.ipify.org"), None);
     }
 
     #[tokio::test]

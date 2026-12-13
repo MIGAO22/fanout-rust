@@ -256,6 +256,13 @@ async fn failed_status_records_timeout_origin_and_recovery_clears_it() {
 }
 
 #[test]
+fn warp_check_window_has_floor_and_scales_with_interval() {
+    assert_eq!(warp_check_window(10), Duration::from_secs(45));
+    assert_eq!(warp_check_window(30), Duration::from_secs(120));
+    assert_eq!(warp_check_window(0), Duration::from_secs(45));
+}
+
+#[test]
 fn failed_exit_retry_requires_warp_failure_and_elapsed_timeout() {
     let timeout = Duration::from_secs(60);
     let fresh = std::time::Instant::now();

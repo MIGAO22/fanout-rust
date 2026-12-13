@@ -1398,13 +1398,21 @@ impl Manager {
     pub async fn health_loop(self: Arc<Self>, warp: Arc<WarpService>, pools: Arc<PoolService>) {
         let mut fails: HashMap<usize, u32> = HashMap::new();
         let mut warp_fail_since: HashMap<usize, Instant> = HashMap::new();
+        // slot -> (上次 fork 检查 WARP 的时刻, 那次是否握手中)
+        let mut warp_probe_at: HashMap<usize, (Instant, bool)> = HashMap::new();
         loop {
             let s = self.settings().await;
             tokio::time::sleep(Duration::from_secs(s.conn.health_interval)).await;
             // 单轮巡检必须有硬上限：任何锁等待或子探针挂起都不能让巡检整体停摆，
             // 否则掉线的隧道永远不会被重连，稳定模式也就永远拿不到出口。
             let budget = Duration::from_secs(health_pass_budget_secs(s.conn.health_timeout));
-            let pass = self.health_pass(&warp, &pools, &mut fails, &mut warp_fail_since);
+            let pass = self.health_pass(
+                &warp,
+                &pools,
+                &mut fails,
+                &mut warp_fail_since,
+                &mut warp_probe_at,
+            );
             if tokio::time::timeout(budget, pass).await.is_err() {
                 tracing::warn!(
                     "健康巡检单轮超过 {} 秒未完成，已中止本轮并继续下一轮",
@@ -1422,6 +1430,7 @@ impl Manager {
         pools: &Arc<PoolService>,
         fails: &mut HashMap<usize, u32>,
         warp_fail_since: &mut HashMap<usize, Instant>,
+        warp_probe_at: &mut HashMap<usize, (Instant, bool)>,
     ) {
         {
             let s = self.settings().await;
@@ -1430,6 +1439,7 @@ impl Manager {
             let active_slots: HashSet<_> = tunnels.iter().map(|tunnel| tunnel.slot).collect();
             fails.retain(|slot, _| active_slots.contains(slot));
             warp_fail_since.retain(|slot, _| active_slots.contains(slot));
+            warp_probe_at.retain(|slot, _| active_slots.contains(slot));
             match tokio::time::timeout(WARP_PRUNE_LIMIT, warp.prune(&active_slots)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
@@ -1440,6 +1450,8 @@ impl Manager {
             let warp_timeout =
                 Duration::from_secs(s.conn.warp_handshake_timeout.saturating_mul(60));
             let sem = Arc::new(Semaphore::new(8));
+            let warp_window = warp_check_window(s.conn.health_interval);
+            let mut warp_checked: HashSet<usize> = HashSet::new();
             let mut tasks = Vec::new();
             let mut down = Vec::new();
             for t in tunnels {
@@ -1464,6 +1476,13 @@ impl Manager {
                     continue;
                 }
                 let sem = sem.clone();
+                let (check_warp, warp_live) = match warp_probe_at.get(&t.slot) {
+                    Some((at, live)) if at.elapsed() < warp_window => (false, *live),
+                    _ => (true, true),
+                };
+                if check_warp {
+                    warp_checked.insert(t.slot);
+                }
                 let observability = self.observability.clone();
                 let node_health = self.node_health.clone();
                 let warp_for_task = warp.clone();
@@ -1472,25 +1491,29 @@ impl Manager {
                 let generation = t.generation();
                 tasks.push(tokio::spawn(async move {
                     let _permit = sem.acquire_owned().await.ok();
-                    if let Err(e) = t.runtime.guard_transit().await {
-                        observability.record_failure(
-                            t.slot,
-                            host.clone(),
-                            generation,
-                            "transit_guard_failed",
-                            &e.to_string(),
-                        );
-                        tracing::warn!("隧道 {} 中转路由对齐失败: {e}", t.slot);
-                    }
-                    if warp_enabled {
-                        let (_, live) = t.runtime.transit_status().await;
-                        if !live {
-                            node_health.record_warp(&host, false);
-                            warp_for_task.note_handshake_failure(t.slot).await;
-                            return (t, false, "WARP 尚未握手".to_string(), false, true);
+                    if check_warp {
+                        if let Err(e) = t.runtime.guard_transit().await {
+                            observability.record_failure(
+                                t.slot,
+                                host.clone(),
+                                generation,
+                                "transit_guard_failed",
+                                &e.to_string(),
+                            );
+                            tracing::warn!("隧道 {} 中转路由对齐失败: {e}", t.slot);
                         }
-                        node_health.record_warp(&host, true);
-                        warp_for_task.note_handshake_success(t.slot).await;
+                        if warp_enabled {
+                            let (_, live) = t.runtime.transit_status().await;
+                            if !live {
+                                node_health.record_warp(&host, false);
+                                warp_for_task.note_handshake_failure(t.slot).await;
+                                return (t, false, "WARP 尚未握手".to_string(), false, true);
+                            }
+                            node_health.record_warp(&host, true);
+                            warp_for_task.note_handshake_success(t.slot).await;
+                        }
+                    } else if !warp_live {
+                        return (t, false, "WARP 尚未握手".to_string(), false, true);
                     }
                     if let Some(why) = t.runtime.dead_reason() {
                         node_health.record_probe(&host, false, None, quarantine);
@@ -1560,6 +1583,9 @@ impl Manager {
                     }
                 };
                 if let Ok((t, ok, why, certain, warp_pending)) = result {
+                    if warp_checked.remove(&t.slot) {
+                        warp_probe_at.insert(t.slot, (Instant::now(), !warp_pending));
+                    }
                     if warp_pending {
                         let since = warp_fail_since.entry(t.slot).or_insert_with(Instant::now);
                         if since.elapsed() >= warp_timeout {
@@ -1573,6 +1599,8 @@ impl Manager {
                         fails.insert(t.slot, 0);
                         continue;
                     }
+                    // 出口探测失败多半就是中转断了，下一轮立刻恢复成每轮检查。
+                    warp_probe_at.remove(&t.slot);
                     let n = fails.entry(t.slot).or_insert(0);
                     *n += 1;
                     if certain || *n >= s.conn.health_failures {
@@ -1625,6 +1653,20 @@ const WARP_PRUNE_LIMIT: Duration = Duration::from_secs(60);
 
 /// 单轮健康巡检的硬上限（秒）。巡检循环和进程级看门狗共用，
 /// 看门狗宽限必须覆盖「巡检间隔 + 本上限」，否则合法的慢巡检会被误杀。
+/// WARP 状态核对每轮要 fork 两个 netns 进程（`ip route show` + `wg show dump`），
+/// 低配机上按巡检节拍做会把 CPU 吃满。窗口取巡检间隔的倍数并设下限；
+/// 隧道一旦探测失败就立刻退回每轮检查，所以变慢只发生在健康期间。
+const WARP_CHECK_MIN_SECS: u64 = 45;
+const WARP_CHECK_INTERVAL_MULTIPLIER: u64 = 4;
+
+pub(crate) fn warp_check_window(health_interval_secs: u64) -> Duration {
+    Duration::from_secs(
+        health_interval_secs
+            .saturating_mul(WARP_CHECK_INTERVAL_MULTIPLIER)
+            .max(WARP_CHECK_MIN_SECS),
+    )
+}
+
 pub(crate) fn health_pass_budget_secs(health_timeout_secs: u64) -> u64 {
     health_timeout_secs
         .saturating_mul(10)

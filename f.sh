@@ -99,13 +99,14 @@ web_port() {
 
 public_ip() {
   local ip
+  # NAT 型 VPS 上默认路由的 src 是内网地址（172.16.x.x 之类），拿它当管理地址
+  # 会让用户以为面板没开。先问外部 oracle 要真正的出口 IP，问不到再退回路由源地址。
+  for probe in http://api.ipify.org http://ipv4.icanhazip.com; do
+    ip=$(curl -s --connect-timeout 2 --max-time 4 "$probe" 2>/dev/null | tr -d ' \r\n')
+    [[ $ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && { echo "$ip"; return; }
+  done
   ip=$(ip -4 -o route get 1.1.1.1 2>/dev/null \
     | sed -n 's/.*src \([0-9.][0-9.]*\).*/\1/p' | head -1)
-  if [[ -n $ip ]]; then
-    echo "$ip"
-    return
-  fi
-  ip=$(curl -s --connect-timeout 1 --max-time 2 http://api.ipify.org 2>/dev/null || true)
   echo "${ip:-<本机IP>}"
 }
 

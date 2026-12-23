@@ -46,6 +46,13 @@ pub async fn fetch_nodes_scored(timeout: Duration, score_mode: &str) -> Result<V
     .await
 }
 
+/// 拉节点列表的源顺序：直连 → 直连的 curl 兜底 → 反代。
+///
+/// 为什么必须有 curl 这一步：vpngate 只接受 TLS 1.2 的 ECDHE+CBC 与静态 RSA+GCM 套件
+/// （实测 www.vpngate.net 对 ECDHE+AESGCM / ECDHE+CHACHA20 / TLS 1.3 一律握手失败），
+/// 而 reqwest 用的 rustls 只讲 (EC)DHE+AEAD，两边没有交集，直连必然在 TLS 握手阶段失败。
+/// 一条隧道都还没有的新机器只能靠直连完成首次引导，所以这里退回系统 curl（走 OpenSSL）
+/// 再试一次，否则节点列表永远拿不到，隧道也就永远建不起来。
 pub async fn fetch_nodes_with(
     direct: &str,
     mirror: &str,
@@ -57,9 +64,14 @@ pub async fn fetch_nodes_with(
         Ok(nodes) => return Ok(nodes),
         Err(err) => err,
     };
+    let curl_err = match fetch_nodes_from_curl(direct, "", timeout, score_mode, None).await {
+        Ok(nodes) => return Ok(nodes),
+        Err(err) => err,
+    };
+    let direct_err = format!("{direct_err}；curl 兜底也失败: {curl_err}");
     let mirror = mirror.trim();
     if mirror.is_empty() {
-        return Err(direct_err);
+        return Err(anyhow!("直连失败({direct_err})"));
     }
     match fetch_nodes_from(mirror, mirror_key.trim(), timeout, score_mode).await {
         Ok(nodes) => Ok(nodes),

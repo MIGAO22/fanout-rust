@@ -10,7 +10,7 @@
 
 - 每条出口独立运行在 Linux network namespace 中，母机上网不受影响。
 - 一条出口对应一个本地 SOCKS5 端口，支持 TCP CONNECT、UDP ASSOCIATE 和 DNS。
-- 自动拉取、评分和缓存 VPN Gate 节点；主接口限流时通过 curl 或在线出口兜底。
+- 自动拉取、评分和缓存 VPN Gate 节点；有在线出口时经隧道拉取，一条出口都没有（首次引导）时才用母机直连，直连失败再用 curl 兜底（VPN Gate 的 TLS 套件与 rustls 无交集）。
 - 健康检查、失败候选轮换、退避重连、节点超时替换和旧 WARP 账号清理。
 - 可选的 Cloudflare WARP 中转：注册、WireGuard 握手、分流路由和超时自动替换。
 - 出口组：单一出口、轮询出口、负载均衡、并发出口，所有策略均支持原子成员切换，已有 TCP/UDP 连接不中断。

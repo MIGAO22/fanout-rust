@@ -3,6 +3,17 @@ use crate::models::Node;
 use chrono::Utc;
 
 #[tokio::test]
+async fn is_fresh_gates_refetch_without_touching_the_network() {
+    let cache = NodeCache::default();
+    assert!(!cache.is_fresh(SESSION_REFRESH_SECONDS).await);
+
+    cache.replace(Vec::new()).await;
+    assert!(cache.is_fresh(SESSION_REFRESH_SECONDS).await);
+    // ttl = 0 表示强制过期（面板上的手动刷新走这条）。
+    assert!(!cache.is_fresh(0).await);
+}
+
+#[tokio::test]
 async fn live_node_stats_follow_replaced_snapshot() {
     let cache = NodeCache::default();
     let (stats, at) = cache.live_node_stats().await;

@@ -48,6 +48,14 @@ impl NodeCache {
         self.inner.lock().await.fetched_at.is_some()
     }
 
+    /// 缓存是否在 ttl 秒内有效；只看时间戳，不产生任何网络请求。
+    /// 调用方用它来决定"要不要去拉列表"，避免面板每轮轮询都下载一遍完整节点列表。
+    pub async fn is_fresh(&self, ttl: u64) -> bool {
+        let s = self.inner.lock().await;
+        s.fetched_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(ttl))
+    }
+
     pub async fn live_node_stats(
         &self,
     ) -> (
@@ -91,15 +99,6 @@ impl NodeCache {
         self.replace(nodes).await;
         let s = self.inner.lock().await;
         Ok(selectable_nodes(&s.nodes, residential_only).len())
-    }
-
-    pub async fn ensure_for_sessions(
-        &self,
-        score_mode: &str,
-        residential_only: bool,
-    ) -> Result<usize> {
-        self.ensure(SESSION_REFRESH_SECONDS, score_mode, residential_only)
-            .await
     }
 
     pub async fn replace(&self, nodes: Vec<Node>) {

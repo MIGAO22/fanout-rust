@@ -439,41 +439,76 @@ impl Manager {
         out
     }
 
+    /// 强制重新拉取节点列表（面板上的"刷新"，不看缓存 TTL）。
     pub async fn refresh_nodes(&self) -> Result<usize> {
         let s = self.settings().await;
-        if let Ok(count) = self
-            .nodes
-            .refresh(&s.conn.score_mode, s.residential_only())
-            .await
-        {
-            return Ok(count);
-        }
-        self.refresh_nodes_via_proxies(&s).await
+        self.fetch_nodes(&s, None).await
     }
 
+    /// 缓存过期才拉节点列表，其余同 `refresh_nodes`。
     pub async fn ensure_nodes(&self) -> Result<usize> {
         let s = self.settings().await;
-        if let Ok(count) = self
-            .nodes
-            .ensure(s.conn.node_ttl, &s.conn.score_mode, s.residential_only())
-            .await
-        {
-            return Ok(count);
-        }
-        self.refresh_nodes_via_proxies(&s).await
+        self.fetch_nodes(&s, Some(s.conn.node_ttl)).await
     }
 
+    /// 会话数按 SESSION_REFRESH_SECONDS 的节奏刷新。
     pub async fn ensure_session_stats(&self) {
         let s = self.settings().await;
-        if self
-            .nodes
-            .ensure_for_sessions(&s.conn.score_mode, s.residential_only())
+        self.fetch_nodes(&s, Some(SESSION_REFRESH_SECONDS))
             .await
-            .is_ok()
-        {
-            return;
+            .ok();
+    }
+
+    /// 取节点列表。隐私与可用性的边界在这里：
+    /// - 有在线出口时先经隧道的 SOCKS5 拉取，不把母机真实 IP 暴露给 vpngate；
+    /// - 一个在线出口都没有时（全新机器首次引导、或隧道全挂）才允许母机 IP 直连兜底。
+    ///   直连是首次引导唯一的出路：0 隧道 → 拿不到节点 → 建不了第一条隧道，
+    ///   老逻辑在这种机器上必然 502「没有在线出口可用于拉取节点列表」，永远启动不起来。
+    /// ttl 为 Some 时缓存还新就直接返回计数，不发请求（面板轮询和重连循环靠它挡流量）。
+    async fn fetch_nodes(&self, settings: &WebSettings, ttl: Option<u64>) -> Result<usize> {
+        let residential_only = settings.residential_only();
+        if let Some(ttl) = ttl {
+            if self.nodes.is_fresh(ttl).await {
+                return Ok(self.nodes.nodes(residential_only).await.len());
+            }
         }
-        self.refresh_nodes_via_proxies(&s).await.ok();
+        let online = self.online_exit_count().await;
+        if proxy_first_for_nodes(online) {
+            match self.refresh_nodes_via_proxies(settings).await {
+                Ok(count) => return Ok(count),
+                Err(error) => {
+                    tracing::warn!("经 {online} 条在线出口拉取节点列表失败，改用直连兜底: {error}")
+                }
+            }
+        }
+        let result = match ttl {
+            Some(ttl) => {
+                self.nodes
+                    .ensure(ttl, &settings.conn.score_mode, residential_only)
+                    .await
+            }
+            None => {
+                self.nodes
+                    .refresh(&settings.conn.score_mode, residential_only)
+                    .await
+            }
+        };
+        if let Err(error) = &result {
+            // 走到这里说明连直连都失败了，冷启动的最后一环必须能在日志里看到原因。
+            tracing::warn!("直连拉取节点列表失败: {error}");
+        }
+        result
+    }
+
+    /// 当前处于 up 状态的出口数。
+    async fn online_exit_count(&self) -> usize {
+        let mut count = 0usize;
+        for t in self.tunnels().await {
+            if t.status().await == "up" {
+                count += 1;
+            }
+        }
+        count
     }
 
     pub async fn sync_exit_session_stats(&self) {
@@ -976,7 +1011,9 @@ impl Manager {
             if generation != t.generation() || !self.active(&t).await {
                 return;
             }
-            self.refresh_nodes().await.ok();
+            // 这里用 ensure_nodes 而不是 refresh_nodes：重连循环是每条隧道各自跑的，
+            // 强制刷新会让低配机器在节点全挂时反复下载整份 1.3MB 列表，缓存还新就该跳过。
+            self.ensure_nodes().await.ok();
             backoff = (backoff * 2).min(ceiling);
         }
     }
@@ -1678,6 +1715,13 @@ fn chain_peer<'a>(node: &Node, pool: &'a [Node]) -> Option<&'a Node> {
     pool.iter()
         .filter(|candidate| candidate.hostname != node.hostname)
         .min_by_key(|candidate| usize::from(candidate.country_code == node.country_code))
+}
+
+/// 节点列表的来源优先级：只要还有在线出口就先把隧道当取列表的通道（隐私要求，
+/// 母机真实 IP 不该出现在 vpngate 的访问日志里）；在线出口为 0 才是首次引导，
+/// 此时唯一能用的就是直连，否则全新装好的机器会卡在"没节点→建不了隧道→更没节点"。
+fn proxy_first_for_nodes(online_exits: usize) -> bool {
+    online_exits > 0
 }
 
 fn failed_exit_retry_due(

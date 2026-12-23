@@ -41,30 +41,36 @@ impl TestServer {
         let server_hit = Arc::clone(&hit);
         let server_key = Arc::clone(&key);
         let task = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0u8; 2048];
-            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = socket.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buf[..n]);
-            }
-            server_hit.store(true, Ordering::SeqCst);
-            let request = String::from_utf8_lossy(&request);
-            for line in request.lines().skip(1) {
-                if let Some((name, value)) = line.split_once(':') {
-                    if name.eq_ignore_ascii_case("x-fanout-key") {
-                        *server_key.lock().unwrap() = value.trim().to_owned();
+            // 一条连接只服务一个请求：reqwest 失败后 curl 还会再来连一次。
+            loop {
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                let mut request = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                        Err(_) => break,
                     }
                 }
+                server_hit.store(true, Ordering::SeqCst);
+                let request = String::from_utf8_lossy(&request);
+                for line in request.lines().skip(1) {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("x-fanout-key") {
+                            *server_key.lock().unwrap() = value.trim().to_owned();
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
             }
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
         });
         Self {
             url,
@@ -80,6 +86,67 @@ impl TestServer {
 }
 
 impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// 只有 curl 拿得到正常列表的源站：用来模拟 reqwest(rustls) 直连 vpngate 失败、
+/// 必须退回系统 curl 才能完成首次引导的情形。
+struct CurlOnlyServer {
+    url: String,
+    agents: Arc<Mutex<Vec<String>>>,
+    task: JoinHandle<()>,
+}
+
+impl CurlOnlyServer {
+    async fn new(body: String) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let agents = Arc::new(Mutex::new(Vec::new()));
+        let server_agents = Arc::clone(&agents);
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                let mut request = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&request).to_lowercase();
+                let by_curl = head.contains("user-agent: curl/");
+                server_agents
+                    .lock()
+                    .unwrap()
+                    .push(if by_curl { "curl" } else { "other" }.to_string());
+                let body = if by_curl {
+                    body.clone()
+                } else {
+                    "<html>no shared cipher</html>".to_string()
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/csv; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        Self { url, agents, task }
+    }
+
+    fn agents(&self) -> Vec<String> {
+        self.agents.lock().unwrap().clone()
+    }
+}
+
+impl Drop for CurlOnlyServer {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -172,6 +239,36 @@ async fn fetch_nodes_reports_both_failures() {
     assert!(message.contains("反代也失败"));
     assert!(message.contains("HTTP 403"));
     assert!(message.contains("HTTP 500"));
+}
+
+#[tokio::test]
+async fn fetch_nodes_uses_curl_when_reqwest_direct_fails() {
+    // vpngate 只支持 TLS 1.2 的 ECDHE+CBC / 静态 RSA+GCM 套件，rustls 一个都不支持，
+    // reqwest 直连必然失败。没有在线出口的新机器只能靠这一步完成首次引导。
+    let direct = CurlOnlyServer::new(sample_node_csv("bootstrap-node")).await;
+
+    let nodes = fetch_nodes_with(&direct.url, "  ", "", Duration::from_secs(5), "balanced")
+        .await
+        .unwrap();
+
+    assert_eq!(nodes[0].hostname, "bootstrap-node");
+    assert_eq!(
+        direct.agents(),
+        vec!["other".to_string(), "curl".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn fetch_nodes_reports_curl_fallback_when_direct_is_dead() {
+    let direct = TestServer::new("403 Forbidden", "blocked".into()).await;
+    let err = fetch_nodes_with(&direct.url, "  ", "", Duration::from_secs(5), "balanced")
+        .await
+        .unwrap_err();
+
+    let message = err.to_string();
+    assert!(message.contains("直连失败"));
+    assert!(message.contains("HTTP 403"));
+    assert!(message.contains("curl 兜底也失败"));
 }
 
 #[test]

@@ -556,3 +556,42 @@ fn chain_peer_prefers_other_country_then_other_host() {
     let pool = [hop1.clone()];
     assert!(chain_peer(&hop1, &pool).is_none());
 }
+
+#[test]
+fn node_fetch_source_allows_direct_bootstrap_only_without_online_exits() {
+    // 0 条在线出口 = 首次引导，必须允许母机直连，否则新装机器永远拿不到节点列表。
+    assert!(!proxy_first_for_nodes(0));
+    // 只要有在线出口就先走隧道，母机真实 IP 不该出现在 vpngate 的访问日志里。
+    assert!(proxy_first_for_nodes(1));
+    assert!(proxy_first_for_nodes(MAX_EXITS));
+}
+
+#[tokio::test]
+async fn online_exit_count_only_counts_exits_that_are_up() {
+    let temporary = tempfile::tempdir().unwrap();
+    let manager = manager(temporary.path());
+    assert_eq!(manager.online_exit_count().await, 0);
+    assert!(!proxy_first_for_nodes(manager.online_exit_count().await));
+
+    let up = Tunnel::new(
+        1,
+        30_001,
+        new_socks_cred(),
+        node("node-up"),
+        Arc::new(MockRuntime::new(new_socks_cred(), false)),
+    );
+    up.set_status("up", "").await;
+    let down = Tunnel::new(
+        2,
+        30_002,
+        new_socks_cred(),
+        node("node-down"),
+        Arc::new(MockRuntime::new(new_socks_cred(), false)),
+    );
+    down.set_status("failed", "连不上").await;
+    manager.tunnels.lock().await.insert(1, up);
+    manager.tunnels.lock().await.insert(2, down);
+
+    assert_eq!(manager.online_exit_count().await, 1);
+    assert!(proxy_first_for_nodes(manager.online_exit_count().await));
+}

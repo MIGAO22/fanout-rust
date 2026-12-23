@@ -24,7 +24,13 @@ else
   UNIT=/etc/init.d/${SERVICE}
 fi
 if [[ -z $WORK_DIR && -f $UNIT ]]; then
-  WORK_DIR=$(sed -n 's/.*-dir \([^ ]*\).*/\1/p' "$UNIT" | head -1)
+  # OpenRC 的 init 脚本里 command_args 是带引号写的（command_args="-dir /var/lib/fanout"），
+  # 旧写法会把结尾那个双引号一起当成目录名（WORK_DIR=/var/lib/fanout"）。目录名脏了以后，
+  # 更新时回写 command_args 就多出一个引号，把 init 脚本写成 "unterminated quoted string"，
+  # 服务起不来、f update 只能自动回滚；菜单里其它读 $WORK_DIR/... 的功能也一并拿不到文件。
+  # 所以取目录时遇到空格或引号都要停下。
+  WORK_DIR=$(sed -n 's/.*-dir \([^ "]*\).*/\1/p' "$UNIT" | head -1)
+  WORK_DIR=${WORK_DIR%\"}
 fi
 WORK_DIR=${WORK_DIR:-/var/lib/fanout}
 
@@ -405,6 +411,12 @@ do_update() {
     svc_reload
   elif [[ $INIT_SYS == openrc && -f $UNIT ]]; then
     sed -i "s#^command_args=.*#command_args=\"-dir ${WORK_DIR}\"#" "$UNIT"
+    # OpenRC 是用 /bin/sh 读 init 脚本的，回写后先自己解析一遍；写坏了立刻还原，
+    # 不要等服务起不来再靠后面的回滚兜底。
+    if ! sh -n "$UNIT" 2>/dev/null; then
+      cp -p "$tmp/unit.prev" "$UNIT"
+      echo -e "  ${R}init 脚本回写后语法不通过，已还原${N}"
+    fi
   fi
   migrate_port_to_settings
   local ready=0

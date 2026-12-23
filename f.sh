@@ -352,6 +352,15 @@ do_update() {
     *) echo -e "  ${R}不支持的架构 ${arch}${N}"; return ;;
   esac
   asset="fanout-rust-linux-${goarch}.tar.gz"
+  # Alpine/musl 跑不了 glibc 产物：优先取 -musl 静态包，没有则退回通用包。
+  if [[ -f /etc/alpine-release ]] || ldd --version 2>&1 | grep -qi musl; then
+    if curl -fsSIL "https://github.com/${REPO}/releases/latest/download/fanout-rust-linux-${goarch}-musl.tar.gz" >/dev/null 2>&1; then
+      asset="fanout-rust-linux-${goarch}-musl.tar.gz"
+      echo "  检测到 musl 系统，使用静态包"
+    else
+      echo "  检测到 musl 系统，但该版本没有 musl 包，退回通用包"
+    fi
+  fi
 
   echo -e "\n  当前 $("$BIN" -version 2>/dev/null || echo '-')  来源 ${REPO}"
   tmp=$(mktemp -d) || return

@@ -84,7 +84,7 @@ name="fanout-rust"
 description="fanout-rust - VPN Gate 出口扇出网关"
 command="${BIN}"
 command_args="-dir ${WORK_DIR}"
-command_background=true
+# supervise-daemon 自己做后台化与重启；再设 command_background 会和它冲突。
 pidfile="/run/fanout-rust.pid"
 output_log="/var/log/fanout-rust.log"
 error_log="/var/log/fanout-rust.log"
@@ -135,6 +135,9 @@ pkg_for() {
     tar)      echo tar ;;
     ip)       case "$mgr" in apk) echo iproute2 ;; pacman) echo iproute2 ;; *) echo iproute ;; esac ;;
     iptables) echo iptables ;;
+    # wg 由 wireguard-tools 提供；Alpine 的最小系统不带，双跳功能会静默不可用。
+    # RHEL 系主仓库没有这个包（要 EPEL），留空让调用方跳过，别把整个安装拖挂。
+    wg)       case "$mgr" in dnf|yum) echo '' ;; *) echo wireguard-tools ;; esac ;;
     unzip)    echo unzip ;;
   esac
 }
@@ -166,7 +169,7 @@ MGR=$(detect_mgr)
 [[ "$MGR" == "apt-get" ]] && iproute_pkg=iproute2 || iproute_pkg=iproute
 
 need_cmd=()
-for c in openvpn curl openssl tar iptables; do
+for c in openvpn curl openssl tar iptables wg; do
   command -v "$c" >/dev/null || need_cmd+=("$c")
 done
 command -v ip >/dev/null || need_cmd+=(ip)
@@ -179,7 +182,13 @@ if [[ ${#need_cmd[@]} -gt 0 ]]; then
   fi
   pkgs=()
   for c in "${need_cmd[@]}"; do
-    if [[ "$c" == "ip" ]]; then pkgs+=("$iproute_pkg"); else pkgs+=("$(pkg_for "$c" "$MGR")"); fi
+    if [[ "$c" == "ip" ]]; then
+      pkgs+=("$iproute_pkg")
+    else
+      p=$(pkg_for "$c" "$MGR")
+      # pkg_for 返回空 = 该发行版主仓库没有对应包，跳过而不是让整条安装失败。
+      if [[ -n "$p" ]]; then pkgs+=("$p"); else echo "      跳过 $c：$MGR 主仓库没有对应包，需要时手动装"; fi
+    fi
   done
   echo "      安装: ${pkgs[*]}"
   install_pkgs "$MGR" "${pkgs[@]}" || {
@@ -234,7 +243,17 @@ esac
 
 echo "      下载预编译版本 (${GOARCH})"
 TMP=$(mktemp -d)
+# Alpine/musl 跑不了 glibc 产物：优先取 -musl 静态包，该版本没发 musl 时退回通用包。
 ASSET="fanout-rust-linux-${GOARCH}.tar.gz"
+if [[ -f /etc/alpine-release ]] || ldd --version 2>&1 | grep -qi musl; then
+  MUSL_ASSET="fanout-rust-linux-${GOARCH}-musl.tar.gz"
+  if curl -fsSIL "https://github.com/${REPO}/releases/latest/download/${MUSL_ASSET}" >/dev/null 2>&1; then
+    ASSET="$MUSL_ASSET"
+    echo "      检测到 musl 系统，使用静态包"
+  else
+    echo "      检测到 musl 系统，但该版本没有 musl 包，退回通用包（可能无法运行）"
+  fi
+fi
 URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
 if ! curl -fsSL "$URL" -o "$TMP/$ASSET" \
    || ! curl -fsSL "https://github.com/${REPO}/releases/latest/download/checksums.txt" -o "$TMP/checksums.txt"; then
@@ -247,7 +266,10 @@ if ! (cd "$TMP" && grep -F "$ASSET" checksums.txt | sha256sum -c -); then
   exit 1
 fi
 tar xzf "$TMP/$ASSET" -C "$TMP"
-"$TMP/fanout-rust" -version >/dev/null
+if ! "$TMP/fanout-rust" -version >/dev/null 2>&1; then
+  echo "      下载到的二进制无法在本机运行（Alpine/musl 需要 -musl 静态包）" >&2
+  exit 1
+fi
 if [[ -f "$BIN" ]]; then
   cp -p "$BIN" "$BIN.prev"
   INSTALL_BACKUP=1

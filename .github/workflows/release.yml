@@ -38,8 +38,18 @@ jobs:
         include:
           - goarch: amd64
             rustarch: x86_64
+            libc: gnu
+            suffix: ''
           - goarch: arm64
             rustarch: aarch64
+            libc: gnu
+            suffix: ''
+          # Alpine 是 musl，跑不了上面的 glibc 产物，要多发一份静态包。
+          # arm64-musl 需要交叉的 musl C 工具链（ring 有 C 代码），暂只提供 amd64。
+          - goarch: amd64
+            rustarch: x86_64
+            libc: musl
+            suffix: '-musl'
     steps:
       - uses: actions/checkout@v4
       - name: 从标签同步版本号
@@ -57,23 +67,41 @@ jobs:
           rustup target add aarch64-unknown-linux-gnu
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+      # ring 里的 C/汇编要按目标 libc 编译，musl 需要 musl-gcc（由 musl-tools 提供）。
+      - name: 安装 musl 工具链
+        if: matrix.libc == 'musl'
+        run: |
+          rustup target add ${{ matrix.rustarch }}-unknown-linux-musl
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          u=$(printf '%s' "${{ matrix.rustarch }}" | tr 'a-z' 'A-Z')
+          echo "CC_${u}_UNKNOWN_LINUX_MUSL=musl-gcc" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_${u}_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "$GITHUB_ENV"
       - name: 编译
         env:
           GOOS: linux
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: '0'
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --target ${{ matrix.rustarch }}-unknown-linux-gnu
+        run: cargo build --release --target ${{ matrix.rustarch }}-unknown-linux-${{ matrix.libc }}
+      # 产物必须在真正的 Alpine 上跑得起来，否则 install.sh 的 -version 自检会拦下安装。
+      - name: Alpine 冒烟测试
+        if: matrix.libc == 'musl'
+        run: |
+          bin=target/${{ matrix.rustarch }}-unknown-linux-musl/release/fanout-rust
+          file "$bin" | tee /tmp/musl-file.txt
+          grep -qi static /tmp/musl-file.txt || { echo "musl 产物不是静态链接"; exit 1; }
+          docker run --rm -v "$GITHUB_WORKSPACE":/w:ro alpine:3.20 /w/$bin -version
       - name: 打包
         run: |
           mkdir -p dist
-          cp target/${{ matrix.rustarch }}-unknown-linux-gnu/release/fanout-rust dist/
+          cp target/${{ matrix.rustarch }}-unknown-linux-${{ matrix.libc }}/release/fanout-rust dist/
           cp README.md LICENSE install.sh f.sh fanout-rust.service dist/
-          tar -czf fanout-rust-linux-${{ matrix.goarch }}.tar.gz -C dist .
+          tar -czf fanout-rust-linux-${{ matrix.goarch }}${{ matrix.suffix }}.tar.gz -C dist .
       - uses: actions/upload-artifact@v4
         with:
-          name: fanout-rust-linux-${{ matrix.goarch }}
-          path: fanout-rust-linux-${{ matrix.goarch }}.tar.gz
+          name: fanout-rust-linux-${{ matrix.goarch }}${{ matrix.suffix }}
+          path: fanout-rust-linux-${{ matrix.goarch }}${{ matrix.suffix }}.tar.gz
 
   release:
     needs: build

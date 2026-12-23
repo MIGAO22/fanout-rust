@@ -86,6 +86,22 @@ apt install -y openvpn wireguard-tools iproute2 iptables curl ca-certificates ta
 
 ## 安装
 
+### Alpine / musl
+
+Alpine 最小系统不带 bash（安装脚本是 bash 写的），先补：
+
+```bash
+apk add --no-cache bash curl
+REPO=MIGAO22/fanout-rust bash <(curl -fsSL https://raw.githubusercontent.com/MIGAO22/fanout-rust/main/install.sh)
+```
+
+其余依赖（`openvpn`、`wireguard-tools`、`iproute2`、`iptables`、`curl`、`openssl`）由脚本用 `apk` 装。
+
+- v1.2.41 起 Release 额外提供静态包 `fanout-rust-linux-amd64-musl.tar.gz`，脚本检测到 musl 系统会自动选它；CI 会在真正的 `alpine:3.20` 容器里跑一次 `-version` 冒烟测试才发布。
+- glibc 产物在 Alpine 上跑不起来，脚本会在版本自检阶段直接报错退出，不会把坏二进制装上去。
+- arm64 + Alpine 没有预编译包（`ring` 要交叉 musl 的 C 工具链），需要就自行 `cargo build --release --target aarch64-unknown-linux-musl`。
+- 服务走 OpenRC：init 脚本写入 `/etc/init.d/fanout-rust`，用 `supervise-daemon` 做守护与重启（等价 systemd 的 `Restart=on-failure`），开机自启由 `rc-update add fanout-rust default` 完成，日志在 `/var/log/fanout-rust.log`。OpenRC 没有 `NOTIFY_SOCKET`，进程级看门狗在该环境下自动静默。
+
 ### 一键安装
 
 ```bash

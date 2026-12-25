@@ -466,6 +466,10 @@ pub fn ovpn_tuning(budget: Duration, mssfix: i32) -> Vec<String> {
 }
 
 const OVPN_OWN_FAULTS: &[(&str, &str)] = &[
+    (
+        "cannot open tun/tap dev",
+        "本机没有 /dev/net/tun（tun 模块没加载），跟节点无关",
+    ),
     ("message too long", "外层包超过链路 MTU"),
     ("emsgsize", "外层包超过链路 MTU"),
     (

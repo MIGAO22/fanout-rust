@@ -397,4 +397,11 @@ fn openvpn_process_helpers_keep_command_and_failure_shape() {
         "write UDP: message too long\nConnection timed out: retrying with next remote\n",
     );
     assert!(own_fault.starts_with("外层包超过链路 MTU："));
+    // 107 上的原样日志：TLS 已经应答，真正致命的是拿不到 /dev/net/tun，
+    // 但面板只报「节点已应答，卡在后面的步骤」，把人引到节点身上。
+    let tun_missing = ovpn_error_line(concat!(
+        "[opengw.net] Peer Connection Initiated with [AF_INET]119.83.242.105:1680\n",
+        "ERROR: Cannot open TUN/TAP dev /dev/net/tun: No such file or directory (errno=2)\n",
+    ));
+    assert!(tun_missing.starts_with("本机没有 /dev/net/tun"));
 }

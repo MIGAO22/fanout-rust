@@ -212,6 +212,31 @@ if ! command -v wg >/dev/null; then
   fi
 fi
 
+# openvpn 建 tun0 需要 /dev/net/tun。Alpine 最小镜像的 /etc/modules 里没有 tun，
+# 设备节点也就不存在：隧道能走完 TLS、拿到 PUSH_REPLY，最后死在
+# "Cannot open TUN/TAP dev /dev/net/tun"，看着完全像节点坏了（107 就是这样）。
+if [[ ! -e /dev/net/tun ]]; then
+  echo "      缺少 /dev/net/tun，加载 tun 模块并补建设备节点"
+  modprobe tun 2>/dev/null || true
+  if [[ ! -e /dev/net/tun ]]; then
+    mkdir -p /dev/net
+    mknod /dev/net/tun c 10 200 2>/dev/null || true
+    chmod 666 /dev/net/tun 2>/dev/null || true
+  fi
+  # 只 modprobe 撑不过重启：写进开机模块列表（Alpine/Debian 用 /etc/modules，
+  # systemd 系用 modules-load.d）。
+  if [[ -f /etc/modules ]] && ! grep -qx tun /etc/modules 2>/dev/null; then
+    echo tun >>/etc/modules
+  elif [[ -d /etc/modules-load.d ]] && [[ ! -f /etc/modules-load.d/fanout.conf ]]; then
+    echo tun >/etc/modules-load.d/fanout.conf
+  fi
+  if [[ -e /dev/net/tun ]]; then
+    echo "      已就绪：$(ls -l /dev/net/tun)"
+  else
+    echo "      还是建不出来：这台机器的内核可能没有 tun 驱动，出口一定起不来，先确认内核"
+  fi
+fi
+
 echo "[2/6] 获取程序"
 # SELF_REPO 是本仓库自己的身份，REPO 决定「去哪拿预编译包」和「以后从哪自更新」。
 # 认不出来源时必须停手，绝不能退回上游：上游二进制没有这里的界面重写和连接层加固，

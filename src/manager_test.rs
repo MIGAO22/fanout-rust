@@ -648,3 +648,42 @@ async fn online_exit_count_only_counts_exits_that_are_up() {
     assert_eq!(manager.online_exit_count().await, 1);
     assert!(proxy_first_for_nodes(manager.online_exit_count().await));
 }
+
+#[tokio::test]
+async fn strict_countries_keep_replacement_inside_selected_regions() {
+    let temporary = tempfile::tempdir().unwrap();
+    let manager = manager(temporary.path());
+    let mut us = node("node-us");
+    us.country_code = "US".into();
+    let mut jp = node("node-jp");
+    jp.country_code = "JP".into();
+    manager.nodes.replace(vec![us.clone(), jp]).await;
+    manager
+        .update_settings(WebSettings {
+            conn: ConnSettings {
+                strict_countries: vec!["JP".to_string()],
+                ..ConnSettings::defaults()
+            },
+            ..WebSettings::default()
+        })
+        .await
+        .unwrap();
+    let runtime = Arc::new(MockRuntime::new(new_socks_cred(), false));
+    let tunnel = Tunnel::new(1, 30_101, new_socks_cred(), us, runtime);
+    manager.tunnels.lock().await.insert(1, tunnel.clone());
+
+    let picks = manager.candidates_for(&tunnel, true).await;
+    let codes: Vec<_> = picks.iter().map(|n| n.country_code.clone()).collect();
+    assert!(
+        codes.iter().all(|code| code == "JP"),
+        "补位出现别国节点: {codes:?}"
+    );
+    assert!(
+        !picks.iter().any(|n| n.hostname == "node-us"),
+        "当前节点在别国时不能被塞回候选，严格国家会绕过去"
+    );
+    assert!(
+        !picks.is_empty(),
+        "同区优先要让位给国家闸门，否则一条候选都排不出来"
+    );
+}

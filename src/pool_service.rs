@@ -1947,6 +1947,16 @@ impl PoolService {
                 now,
             )
         };
+        // 全局严格出口国家也要管住「复用现成出口」这条路径，否则补位会从别国的
+        // 空闲出口里挑，绕开面板上勾的国家。
+        let gate =
+            crate::nodes::country_gate(&self.inner.manager.settings().await.conn.strict_countries);
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .filter(|candidate| {
+                gate.is_empty() || gate.contains(&candidate.country_code.to_uppercase())
+            })
+            .collect();
         let preferred_slots = if pool.strict_country {
             assessment.need
         } else {
@@ -2072,7 +2082,11 @@ impl PoolService {
         preferred_only: bool,
     ) -> Result<crate::models::Node> {
         self.inner.manager.ensure_nodes().await.ok();
-        let nodes = self.inner.manager.node_list(false).await.0;
+        let mut nodes = self.inner.manager.node_list(false).await.0;
+        // 全局严格出口国家同样管着补位：组自己的首选国家之外，还要过这道闸。
+        let gate =
+            crate::nodes::country_gate(&self.inner.manager.settings().await.conn.strict_countries);
+        crate::nodes::keep_strict_countries(&mut nodes, &gate);
         let used: HashSet<_> = self
             .inner
             .manager

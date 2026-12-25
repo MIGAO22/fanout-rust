@@ -7,7 +7,11 @@ use rand::Rng;
 use reqwest::{header::HeaderValue, Client, StatusCode};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap, net::IpAddr, num::IntErrorKind, process::Command, str::FromStr,
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    num::IntErrorKind,
+    process::Command,
+    str::FromStr,
     time::Duration,
 };
 
@@ -196,6 +200,23 @@ pub async fn fetch_nodes_via_socks(
     score_mode: &str,
 ) -> Result<Vec<Node>> {
     fetch_nodes_from_curl(VPNGATE_API, "", timeout, score_mode, Some(proxy)).await
+}
+
+/// 严格出口国家的判定集合：统一成大写，空集合表示不限制。
+pub fn country_gate(codes: &[String]) -> HashSet<String> {
+    codes
+        .iter()
+        .map(|code| code.trim().to_uppercase())
+        .filter(|code| code.len() == 2)
+        .collect()
+}
+
+/// 就地按严格国家过滤候选节点。空集合直接返回，别把「没勾」当成「一个都不给」。
+pub fn keep_strict_countries(nodes: &mut Vec<Node>, gate: &HashSet<String>) {
+    if gate.is_empty() {
+        return;
+    }
+    nodes.retain(|node| gate.contains(&node.country_code.to_uppercase()));
 }
 
 pub fn parse_node_csv(body: &str, score_mode: &str) -> Result<Vec<Node>> {

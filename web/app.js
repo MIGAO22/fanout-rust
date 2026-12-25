@@ -2025,7 +2025,7 @@ const DEF = {
   health_interval:10, health_failures:3, health_timeout:6,
   warp_handshake_timeout:5,
   backoff_min:5, backoff_max:60, connect_budget:35,
-  max_tries:6, panel_debounce:1500, score_mode:'balanced', node_ttl:600, strict_exit_count:0,
+  max_tries:6, panel_debounce:1500, score_mode:'balanced', node_ttl:600, strict_exit_count:0, strict_countries:[],
   smart_selection:true, min_dwell_secs:60, switch_cooldown_secs:30, node_quarantine_secs:120,
 };
 function setV(id, v){ const el = $(id); if(el) el.value = (v == null ? '' : v); }
@@ -2042,6 +2042,32 @@ function syncPlaintextMode(){
   const box = $('#setPlaintextModeBox');
   if(box) box.hidden = !$('#setPlaintextEscape').checked;
 }
+
+let setCountries = [];
+
+function renderSetCountries(list){
+  const box = $('#setCountries');
+  if(!box) return;
+  box.innerHTML = (list || []).map(r =>
+      '<label><input type="checkbox" value="' + esc(r.code) + '"'
+      + (setCountries.indexOf(r.code) >= 0 ? ' checked' : '') + '>'
+      + '<span class="h">' + esc(r.name || r.code) + '</span>'
+      + '<span class="n">' + esc(r.code) + ' · ' + num(r.available) + ' 个节点</span></label>'
+    ).join('') || '<div class="none">节点清单还没读到，先刷新一次节点再回来勾</div>';
+  syncSetCountries(false);
+}
+
+function syncSetCountries(markDirtyFlag){
+  setCountries = $$('#setCountries input:checked').map(i => i.value);
+  const hint = $('#setCountriesHint');
+  if(hint && !setCountries.length){
+    hint.textContent = '没勾任何国家 = 不限。勾选后，掉线换节点、向导开通、出口组补位都只从这些国家里挑；'
+      + '已经在别国的出口不会被主动停掉，等它下次换节点时自然落回所选国家。';
+  }
+  if(markDirtyFlag) markDirty(true);
+}
+
+$('#setCountries').addEventListener('change', () => syncSetCountries(true));
 
 async function loadSettingsPage(){
   $('#setPw').value = '';
@@ -2095,6 +2121,9 @@ async function loadSettingsPage(){
     setV('#setWarpPoolSize', wp.size || 4);
     setV('#setWarpPoolTtl', wp.prewarm_ttl_secs || 1800);
     setV('#setWarpPoolRotate', wp.rotate_after_failures || 3);
+    setCountries = (c.strict_countries || []).slice();
+    api('/api/regions').then(r => renderSetCountries(r || []))
+      .catch(() => renderSetCountries([]));
     markDirty(false);
   }catch(err){ $('#setPathHint').textContent = '读取失败: ' + err.message; }
 }
@@ -2520,6 +2549,7 @@ $('#setSave').onclick = async e => {
     panel_debounce:   getV('#setPanelDebounce', DEF.panel_debounce),
     node_ttl:         getV('#setNodeTtl', DEF.node_ttl),
     strict_exit_count: getV('#setStrictExitCount', DEF.strict_exit_count),
+    strict_countries: setCountries,
     score_mode:       $('#setScoreMode').value,
     aead_only:        $('#setAeadOnly').checked,
     smart_selection:  $('#setSmartSelection').checked,

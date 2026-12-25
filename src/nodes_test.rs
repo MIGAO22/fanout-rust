@@ -954,3 +954,26 @@ fn socks_server_json_and_url_match_go() {
         "socks5://1.2.3.4:20000"
     );
 }
+
+#[test]
+fn strict_country_gate_keeps_only_selected_countries() {
+    let mut nodes = ["JP", "US", "jp", ""]
+        .iter()
+        .enumerate()
+        .map(|(i, cc)| Node {
+            hostname: format!("node-{i}"),
+            country_code: cc.to_string(),
+            ..Node::default()
+        })
+        .collect::<Vec<_>>();
+    // 没勾任何国家 = 不限制，不能把候选清空。
+    let off = country_gate(&[]);
+    keep_strict_countries(&mut nodes, &off);
+    assert_eq!(nodes.len(), 4);
+
+    let gate = country_gate(&[" jp ".to_string(), "JP".to_string(), "X".to_string()]);
+    assert_eq!(gate.len(), 1, "小写、重复、畸形国家码都要被收掉");
+    keep_strict_countries(&mut nodes, &gate);
+    let left: Vec<_> = nodes.iter().map(|n| n.hostname.clone()).collect();
+    assert_eq!(left, vec!["node-0".to_string(), "node-2".to_string()]);
+}

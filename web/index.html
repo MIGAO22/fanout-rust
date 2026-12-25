@@ -1331,6 +1331,13 @@ html[data-theme="dark"] .scr{background:rgba(0,0,0,.62)}
                   掉线的每轮只重建一条、其余在原地重试。小内存机器靠它挡住出口数越跑越多。
                   填 0 表示不启用，仍只受启动参数 -max 约束。</div>
               </div>
+              <div class="field">
+                <label>严格出口国家</label>
+                <div class="pb-list" id="setCountries" style="max-height:176px"></div>
+                <div class="hint" id="setCountriesHint">勾选后，掉线换节点、向导开通、出口组补位都只从这些国家里挑，
+                  一个都不勾等于不限。已经在别国的出口不会因此被停掉，等它下次换节点时自然落回所选国家。
+                  所选国家暂时没有可用节点时，这条出口保持重试，不会跨国家兜底。</div>
+              </div>
             </div>
           </section>
 

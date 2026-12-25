@@ -197,6 +197,10 @@ pub struct ConnSettings {
     /// 低配机靠它挡住出口数漂移——单次开通、出口组补位都不能越过这个数。
     #[serde(default)]
     pub strict_exit_count: usize,
+    /// 严格出口国家（两位国家码，空 = 不限）：掉线换节点、向导开通、出口组补位
+    /// 都只从这些国家里挑。已经在别国的出口不主动停，等它下次换节点时落回来。
+    #[serde(default)]
+    pub strict_countries: Vec<String>,
 }
 
 fn default_plaintext_escape_mode() -> String {
@@ -283,6 +287,19 @@ impl WebSettings {
         };
         // 超过硬上限的严格数量没有意义，收进来免得面板上显示一个开不到的数。
         c.strict_exit_count = c.strict_exit_count.min(crate::models::MAX_EXITS);
+        // 国家码统一成大写去重，顺手挡掉面板传进来的空串和畸形值；勾太多等于没勾，
+        // 上限给 10 个，避免这个开关被当成「全选」用而失去意义。
+        let mut seen = std::collections::HashSet::new();
+        c.strict_countries.retain(|code| {
+            let bytes = code.as_bytes();
+            bytes.len() == 2
+                && bytes.iter().all(u8::is_ascii_alphabetic)
+                && seen.insert(code.to_uppercase())
+        });
+        c.strict_countries
+            .iter_mut()
+            .for_each(|code| *code = code.to_uppercase());
+        c.strict_countries.truncate(10);
         if !matches!(
             c.score_mode.as_str(),
             "balanced" | "speed" | "idle" | "ping"
@@ -347,6 +364,7 @@ impl ConnSettings {
             plaintext_escape: false,
             plaintext_escape_mode: default_plaintext_escape_mode(),
             strict_exit_count: 0,
+            strict_countries: Vec::new(),
         }
     }
 }

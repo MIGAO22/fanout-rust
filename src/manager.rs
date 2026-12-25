@@ -710,7 +710,30 @@ impl Manager {
         Err(anyhow!("找不到空闲 SOCKS5 端口"))
     }
 
+    /// 严格出口国家的准入判断：面板上手动点某个节点开通也要走这里，
+    /// 否则勾了国家还能靠点一下越过去。空集合表示不限制。
+    async fn ensure_country_allowed(&self, node: &Node) -> Result<()> {
+        let gate = crate::nodes::country_gate(&self.settings().await.conn.strict_countries);
+        if gate.is_empty() || gate.contains(&node.country_code.to_uppercase()) {
+            return Ok(());
+        }
+        let mut allowed: Vec<_> = gate.into_iter().collect();
+        allowed.sort();
+        let where_ = if node.country.is_empty() {
+            &node.country_code
+        } else {
+            &node.country
+        };
+        bail!(
+            "严格出口国家只允许 {}，{} 在 {}，不在范围内",
+            allowed.join("/"),
+            node.hostname,
+            where_
+        )
+    }
+
     pub async fn start(&self, node: Node) -> Result<Arc<Tunnel>> {
+        self.ensure_country_allowed(&node).await?;
         self.ensure_nodes().await.ok();
         let _allocation = self.allocate.lock().await;
         if self.closing.load(Ordering::Acquire) {
@@ -941,8 +964,13 @@ impl Manager {
             let rejected = self.quality.rejected_ips().await;
             nodes.retain(|node| node.ip.is_empty() || !rejected.contains(&node.ip));
         }
+        // 严格出口国家：掉线补上来的也必须是勾中的国家，不跨国家兜底。
+        let gate = crate::nodes::country_gate(&s.conn.strict_countries);
+        crate::nodes::keep_strict_countries(&mut nodes, &gate);
         let first = t.node().await;
-        let region = if first.country_code.is_empty() {
+        // 勾了严格国家就得让「同区优先」让位：候选已经被过滤成只剩所选国家，
+        // 再按原国家分区会让第一轮直接空转，永远换不进所选国家。
+        let region = if first.country_code.is_empty() || !gate.is_empty() {
             String::new()
         } else {
             first.country_code.clone()
@@ -957,7 +985,7 @@ impl Manager {
         for h in &avoid {
             avoid_map.insert(h.clone(), true);
         }
-        if s.conn.smart_selection {
+        let mut ordered = if s.conn.smart_selection {
             let mode = s.conn.score_mode.clone();
             let health = self.node_health.clone();
             order_candidates_scored(
@@ -981,7 +1009,11 @@ impl Manager {
                 &used_map,
                 &avoid_map,
             )
-        }
+        };
+        // 排序函数会把隧道当前那个节点塞回候选（同节点重连），严格国家下它可能
+        // 正是别国那台；这里再过一次闸，补位才绕不出去。
+        crate::nodes::keep_strict_countries(&mut ordered, &gate);
+        ordered
     }
 
     async fn active(&self, t: &Arc<Tunnel>) -> bool {
@@ -1260,7 +1292,9 @@ impl Manager {
 
     async fn pick_nodes(&self, req: &ProvisionRequest) -> Result<Vec<Node>> {
         let s = self.settings().await;
-        let nodes = self.nodes.nodes(s.residential_only()).await;
+        let mut nodes = self.nodes.nodes(s.residential_only()).await;
+        let gate = crate::nodes::country_gate(&s.conn.strict_countries);
+        crate::nodes::keep_strict_countries(&mut nodes, &gate);
         let used = self.used_hosts(None).await;
         let mut out = Vec::new();
         if req.every_region {
@@ -1296,6 +1330,14 @@ impl Manager {
             out.truncate(room);
         }
         if out.is_empty() {
+            if !gate.is_empty() {
+                let mut codes: Vec<_> = gate.into_iter().collect();
+                codes.sort();
+                return Err(anyhow!(
+                    "严格出口国家 {} 里没有符合条件的空闲节点，不会跨国家补位",
+                    codes.join("/")
+                ));
+            }
             Err(anyhow!("没有符合条件的空闲节点"))
         } else {
             Ok(out)

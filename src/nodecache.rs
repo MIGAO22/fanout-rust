@@ -109,12 +109,13 @@ impl NodeCache {
     }
 
     pub async fn refresh(&self, score_mode: &str, residential_only: bool) -> Result<usize> {
-        {
-            let mut s = self.inner.lock().await;
-            s.fetched_at = None;
-            s.fetched_at_utc = None;
-        }
-        self.ensure(0, score_mode, residential_only).await
+        // 先拉再换，不能先清：这台机器到 vpngate 只有 30KB/s 且会打嗝，
+        // 一旦「清空 + 拉取失败」，面板就变成空列表，所有掉线的出口都换不到节点。
+        // 旧清单哪怕过期也比没有强，`is_fresh` 会自己决定什么时候再试。
+        let nodes = fetch_nodes_scored(Duration::from_secs(120), score_mode).await?;
+        self.replace(nodes).await;
+        let s = self.inner.lock().await;
+        Ok(selectable_nodes(&s.nodes, residential_only).len())
     }
 }
 

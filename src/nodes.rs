@@ -22,6 +22,8 @@ const VPNGATE_MIRROR: &str = "https://p.xy.kg/vpngate";
 const MIRROR_KEY: &str = "8rhIFzFKRJMFAe-xP5OQPclDEvSjKlHo";
 const VPNGATE_OWN_NET: &str = "219.100.37.0/24";
 const NODE_LIST_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// 慢链路上半份清单也能救场：少于这个条数就按失败处理，让调用方继续用旧缓存。
+const PARTIAL_MIN_NODES: usize = 20;
 
 pub fn mirror_url() -> String {
     std::env::var("FANOUT_VPNGATE_MIRROR")
@@ -125,27 +127,40 @@ pub async fn fetch_nodes_from(
         anyhow::bail!("拉取节点列表失败: HTTP {}", resp.status().as_u16());
     }
     let mut raw = Vec::new();
+    let mut truncated = String::new();
     loop {
         if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
-            anyhow::bail!("拉取节点列表超时，已收到 {} 字节", raw.len());
+            truncated = format!("总时长用尽，已收到 {} 字节", raw.len());
+            break;
         }
-        let chunk = tokio::time::timeout(stall, resp.chunk())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "节点列表传输停顿超过 {} 秒，已收到 {} 字节",
+        let chunk = match tokio::time::timeout(stall, resp.chunk()).await {
+            Err(_) => {
+                truncated = format!(
+                    "传输停顿超过 {} 秒，已收到 {} 字节",
                     stall.as_secs(),
                     raw.len()
-                )
-            })?
-            .context("读取节点列表失败")?;
-        let Some(chunk) = chunk else { break };
+                );
+                break;
+            }
+            Ok(Err(err)) => return Err(err).context("读取节点列表失败"),
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(chunk))) => chunk,
+        };
         if raw.len().saturating_add(chunk.len()) > NODE_LIST_MAX_BYTES {
             anyhow::bail!("节点列表超过 {NODE_LIST_MAX_BYTES} 字节上限");
         }
         raw.extend_from_slice(&chunk);
     }
-    parse_node_csv(&String::from_utf8_lossy(&raw), score_mode)
+    let nodes = parse_node_csv(&String::from_utf8_lossy(&raw), score_mode)?;
+    // 清单是按行的，尾巴断掉只会少几个国家，不会让已收到的行变得不可用。
+    // 107 那种 30KB/s 还会打嗝的链路，掐掉半份数据等于把整台机器判成「没有节点」。
+    if !truncated.is_empty() {
+        if nodes.len() < PARTIAL_MIN_NODES {
+            anyhow::bail!("{truncated}，只解析出 {} 条", nodes.len());
+        }
+        tracing::warn!("节点列表被截断（{truncated}），先用这 {} 条", nodes.len());
+    }
+    Ok(nodes)
 }
 
 async fn fetch_nodes_from_curl(
@@ -159,7 +174,7 @@ async fn fetch_nodes_from_curl(
     let key = key.to_string();
     let proxy = proxy.map(str::to_string);
     let secs = timeout.as_secs().clamp(10, 240).to_string();
-    let body = tokio::task::spawn_blocking(move || {
+    let (body, complete) = tokio::task::spawn_blocking(move || {
         let mut command = Command::new("curl");
         command.args([
             "-fsSL".to_string(),
@@ -182,16 +197,29 @@ async fn fetch_nodes_from_curl(
         command.arg(url);
         let output = command.output().context("curl 拉取节点列表失败")?;
         if !output.status.success() {
-            anyhow::bail!(
-                "curl 拉取节点列表失败: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+            let code = output.status.code().unwrap_or_default();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            // 28 = 超时或速度过低，18 = 传输中途断：这些情况下 curl 已经把收到的
+            // 字节写到 stdout 了，半份清单照样能解析出可用节点，别整份丢掉。
+            if !matches!(code, 18 | 28) {
+                anyhow::bail!("curl 拉取节点列表失败: {stderr}");
+            }
         }
-        Ok::<String, anyhow::Error>(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok::<(String, bool), anyhow::Error>((
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            output.status.success(),
+        ))
     })
     .await
     .context("curl 节点拉取任务异常退出")??;
-    parse_node_csv(&body, score_mode)
+    let nodes = parse_node_csv(&body, score_mode)?;
+    if !complete {
+        if nodes.len() < PARTIAL_MIN_NODES {
+            anyhow::bail!("curl 拉到的节点列表不完整，只有 {} 条", nodes.len());
+        }
+        tracing::warn!("curl 拿到的节点列表被截断，先用这 {} 条", nodes.len());
+    }
+    Ok(nodes)
 }
 
 pub async fn fetch_nodes_via_socks(

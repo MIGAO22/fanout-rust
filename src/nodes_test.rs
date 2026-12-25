@@ -977,3 +977,24 @@ fn strict_country_gate_keeps_only_selected_countries() {
     let left: Vec<_> = nodes.iter().map(|n| n.hostname.clone()).collect();
     assert_eq!(left, vec!["node-0".to_string(), "node-2".to_string()]);
 }
+
+#[test]
+fn truncated_csv_keeps_the_rows_that_arrived_whole() {
+    let full = format!(
+        "*vpn_servers\n{CSV_HEADER}\n{}\n{}\n{}\n*\n",
+        "vpn1,1.2.3.4,100,20,10000000,Japan,JP,3,1,1,1,2,op,,",
+        "vpn2,1.2.3.5,100,21,10000000,Korea,KR,3,1,1,1,2,op,,",
+        "vpn3,1.2.3.6,100,22,10000000,Japan,JP,3,1,1,1,2,op,,"
+    );
+    let cfg = STANDARD.encode(b"client\nremote 1.2.3.4 443\n");
+    let full = full.replace("op,,\n", &format!("op,,{cfg}\n"));
+    // 模拟传输在最后一行中间断掉：前面完整的行必须还能用，而不是整份作废。
+    let cut = full
+        .trim_end()
+        .rsplit_once("vpn3")
+        .map(|(head, _)| head.to_string());
+    let truncated = cut.expect("构造得出截断点");
+    let nodes = parse_node_csv(&truncated, "balanced").unwrap();
+    let hosts: Vec<_> = nodes.iter().map(|n| n.hostname.clone()).collect();
+    assert_eq!(hosts, vec!["vpn1".to_string(), "vpn2".to_string()]);
+}

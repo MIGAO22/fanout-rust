@@ -795,6 +795,9 @@ fn warp_pull_filters_match_openvpn_syntax_and_version() {
         "--pull-filter",
         "ignore",
         "mssfix",
+        "--pull-filter",
+        "ignore",
+        "redirect-gateway",
     ];
     assert_eq!(
         filters.iter().map(String::as_str).collect::<Vec<_>>(),

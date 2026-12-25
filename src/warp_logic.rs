@@ -381,7 +381,15 @@ pub fn warp_pull_filters(on: bool, version: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for name in ["tun-mtu", "link-mtu", "mssfix"] {
+    // redirect-gateway 必须走 pull-filter，不能指望 --route-nopull：
+    // openvpn 2.7（Alpine 的 musl 包）先校验推送选项的上下文，节点一推
+    // redirect-gateway 就直接判 "cannot be used in this context
+    // ([PUSH-OPTIONS])" 并 exit 1，在建连之前就死了；--route-nopull 是在
+    // 校验之后才生效的，只影响装不装路由，挡不住这个报错。pull-filter
+    // 是在校验前把选项整条丢掉，所以这里是唯一能救的路子。
+    // 反正这条链路本来就有 --route-nopull，丢掉的推送路由我们自己的
+    // WARP 默认路由会补上，行为不变。
+    for name in ["tun-mtu", "link-mtu", "mssfix", "redirect-gateway"] {
         out.extend(command(&["--pull-filter", "ignore", name]));
     }
     out

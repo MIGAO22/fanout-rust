@@ -311,7 +311,7 @@ pub async fn pools(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "countries": state.manager.country_choices().await,
         "rr_step": crate::models::POOL_DEFAULT_RR_STEP,
         "max_hosts": crate::models::POOL_MAX_HOSTS,
-        "max_exits": state.manager.exit_limit()
+        "max_exits": state.manager.exit_limit().await
     }))
 }
 

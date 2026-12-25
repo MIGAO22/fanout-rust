@@ -311,8 +311,20 @@ impl Manager {
         self.panel.get().cloned()
     }
 
-    pub fn exit_limit(&self) -> usize {
-        self.max_slots.min(MAX_EXITS)
+    /// 允许并存的出口数：`-max`、内置硬上限、严格模式目标数量三者取小。
+    /// 槽位分配、开通数量、出口组补位都走这里，严格模式才不会被旁路绕过去。
+    pub async fn exit_limit(&self) -> usize {
+        let strict = self.settings().await.conn.strict_exit_count;
+        crate::config::strict_exit_cap(strict, self.max_slots.min(MAX_EXITS))
+    }
+
+    /// 严格模式下本轮最多能再开几条；未启用时返回 `None` 表示由调用方自己定。
+    async fn strict_room(&self) -> Option<usize> {
+        let strict = self.settings().await.conn.strict_exit_count;
+        if strict == 0 {
+            return None;
+        }
+        Some(strict.saturating_sub(self.tunnels().await.len()))
     }
 
     pub async fn settings(&self) -> WebSettings {
@@ -323,6 +335,7 @@ impl Manager {
         let next = next.normalized();
         let strict_now = next.conn.ip_quality_strict;
         let strict_was = self.settings().await.conn.ip_quality_strict;
+        let count_cap = next.conn.strict_exit_count;
         {
             let _file_guard = crate::config::settings_file_lock()
                 .lock()
@@ -330,6 +343,31 @@ impl Manager {
             crate::config::save_settings(&self.dir, &next)?;
         }
         *self.settings.write().await = next;
+        if count_cap > 0 {
+            let me = self.clone();
+            tokio::spawn(async move {
+                // 数量写小了要真降下来才算「写多少就多少」：从槽位号最大的开始停，
+                // 每停一条等一下，别把正在跑的出口一次全打断。
+                loop {
+                    let tunnels = me.tunnels().await;
+                    let Some(extra) = tunnels.last().cloned() else {
+                        break;
+                    };
+                    if tunnels.len() <= count_cap || me.closing.load(Ordering::Acquire) {
+                        break;
+                    }
+                    tracing::info!(
+                        "严格模式锁定 {count_cap} 条出口，停掉多余的出口 {}",
+                        extra.slot
+                    );
+                    if let Err(err) = me.stop(extra.slot).await {
+                        tracing::warn!("停掉多余出口 {} 失败: {err}", extra.slot);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            });
+        }
         if strict_now && !strict_was {
             let me = self.clone();
             tokio::spawn(async move {
@@ -651,10 +689,13 @@ impl Manager {
     }
 
     async fn free_slot_port(&self) -> Result<(usize, u16)> {
+        let limit = self.exit_limit().await;
         let tunnels = self.tunnels.lock().await;
-        let slot = (1..=self.exit_limit())
+        let slot = (1..=limit)
             .find(|s| !tunnels.contains_key(s))
-            .ok_or_else(|| anyhow!("出口总数已达 {} 台上限", self.exit_limit()))?;
+            .ok_or_else(|| {
+                anyhow!("出口总数已达 {limit} 台上限（开了严格模式就先改设置里的出口数量）")
+            })?;
         let mut ports: HashSet<u16> = tunnels.values().map(|t| t.port).collect();
         for p in crate::pool_service::pool_ports() {
             ports.insert(p);
@@ -1165,6 +1206,12 @@ impl Manager {
         if req.count == 0 {
             return Err(anyhow!("数量至少为 1"));
         }
+        if let Some(room) = self.strict_room().await {
+            if room == 0 {
+                let strict = self.settings().await.conn.strict_exit_count;
+                return Err(anyhow!("严格模式已锁定 {strict} 条出口，先停掉多余的再开"));
+            }
+        }
         self.ensure_nodes().await.ok();
         let picks = self.pick_nodes(&req).await?;
         let labels = picks
@@ -1243,6 +1290,10 @@ impl Manager {
                     break;
                 }
             }
+        }
+        // 「每地区各开 N 条」会成倍放大总数，严格模式下按剩余额度截断。
+        if let Some(room) = self.strict_room().await {
+            out.truncate(room);
         }
         if out.is_empty() {
             Err(anyhow!("没有符合条件的空闲节点"))
@@ -1381,7 +1432,19 @@ impl Manager {
 
     pub async fn restore(&self) -> Result<()> {
         let state = load_state(&self.dir)?;
-        for p in state.tunnels {
+        // 严格模式要在重启后仍然成立：旧 state 里多出来的出口按槽位号排序，只恢复前 N 条。
+        // 不启用时不动原来的恢复范围，`-max` 大于内置上限的机器不该被这里削掉。
+        let strict = self.settings().await.conn.strict_exit_count;
+        let mut persisted = state.tunnels;
+        persisted.sort_by_key(|p| p.slot);
+        if strict > 0 && persisted.len() > strict {
+            tracing::info!(
+                "严格模式锁定 {strict} 条出口，跳过恢复多余的 {}",
+                persisted.len() - strict
+            );
+            persisted.truncate(strict);
+        }
+        for p in persisted {
             if p.slot == 0 || p.slot > self.max_slots {
                 continue;
             }
@@ -1648,7 +1711,14 @@ impl Manager {
                     }
                 }
             }
-            for (t, why, warp_timeout) in down.into_iter().take(s.conn.reconnect_limit) {
+            // 严格模式是给低配机用的：一轮只重建一条，其余掉线的靠各自的 bring_up 重试，
+            // 免得 N 条同时重连把机器打进连接风暴。
+            let rebuild_limit = if s.conn.strict_exit_count > 0 {
+                1
+            } else {
+                s.conn.reconnect_limit
+            };
+            for (t, why, warp_timeout) in down.into_iter().take(rebuild_limit) {
                 tracing::info!("隧道 {} 已掉线：{}", t.slot, why);
                 let old = t.host().await;
                 self.observability.record_event(

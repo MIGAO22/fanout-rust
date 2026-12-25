@@ -1323,6 +1323,14 @@ html[data-theme="dark"] .scr{background:rgba(0,0,0,.62)}
                 <input class="inp mono" id="setNodeTtl" type="text" inputmode="numeric">
                 <div class="hint">清单很大，过期前重复请求都用缓存，避免重连风暴时把带宽吃满。</div>
               </div>
+              <div class="divider"></div>
+              <div class="field">
+                <label>严格出口数量（0 = 关闭）</label>
+                <input class="inp mono" id="setStrictExitCount" type="text" inputmode="numeric">
+                <div class="hint">填 N 就恒定 N 条：N 写小了马上停掉多余的，向导开通和出口组补位都不许越过它，
+                  掉线的每轮只重建一条、其余在原地重试。小内存机器靠它挡住出口数越跑越多。
+                  填 0 表示不启用，仍只受启动参数 -max 约束。</div>
+              </div>
             </div>
           </section>
 

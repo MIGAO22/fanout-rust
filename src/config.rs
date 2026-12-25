@@ -193,6 +193,10 @@ pub struct ConnSettings {
     /// 明文流量去向：`direct` 走 VPS 直连，`warp` 交给 WARP。
     #[serde(default = "default_plaintext_escape_mode")]
     pub plaintext_escape_mode: String,
+    /// 严格出口数量：填 N 就恒定 N 条，`0` 表示不启用（沿用 `-max` 上限）。
+    /// 低配机靠它挡住出口数漂移——单次开通、出口组补位都不能越过这个数。
+    #[serde(default)]
+    pub strict_exit_count: usize,
 }
 
 fn default_plaintext_escape_mode() -> String {
@@ -277,6 +281,8 @@ impl WebSettings {
         } else {
             c.node_quarantine_secs.clamp(10, 3600)
         };
+        // 超过硬上限的严格数量没有意义，收进来免得面板上显示一个开不到的数。
+        c.strict_exit_count = c.strict_exit_count.min(crate::models::MAX_EXITS);
         if !matches!(
             c.score_mode.as_str(),
             "balanced" | "speed" | "idle" | "ping"
@@ -340,7 +346,18 @@ impl ConnSettings {
             ip_quality_strict: false,
             plaintext_escape: false,
             plaintext_escape_mode: default_plaintext_escape_mode(),
+            strict_exit_count: 0,
         }
+    }
+}
+
+/// 严格出口数量与实际能开的出口数取小。`0` 是「不启用」而不是「一条都不许开」，
+/// 所以只能在这里判断一次，别把 0 直接丢给 `min`。
+pub fn strict_exit_cap(strict: usize, hard_limit: usize) -> usize {
+    if strict == 0 {
+        hard_limit
+    } else {
+        strict.min(hard_limit)
     }
 }
 

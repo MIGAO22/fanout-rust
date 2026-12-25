@@ -1979,6 +1979,7 @@ impl PoolService {
             self.inner
                 .manager
                 .exit_limit()
+                .await
                 .saturating_sub(self.inner.manager.tunnels().await.len()),
         );
         let mut reused = 0;

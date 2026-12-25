@@ -162,6 +162,59 @@ async fn concurrent_starts_reserve_unique_slots_and_ports() {
 }
 
 #[tokio::test]
+async fn strict_exit_count_caps_new_starts_and_trims_the_excess() {
+    let temporary = tempfile::tempdir().unwrap();
+    let manager = manager(temporary.path());
+    let nodes = (1..=4)
+        .map(|index| node(&format!("node-{index}")))
+        .collect();
+    manager.nodes.replace(nodes).await;
+    manager
+        .update_settings(web_settings_with_count(3))
+        .await
+        .unwrap();
+    assert_eq!(manager.exit_limit().await, 3);
+    let first = manager.start(node("node-1")).await.unwrap();
+    manager.start(node("node-2")).await.unwrap();
+    manager.start(node("node-3")).await.unwrap();
+    assert!(manager.start(node("node-4")).await.is_err());
+    assert_eq!(manager.strict_room().await, Some(0));
+
+    // 数量写小必须真的降下来，而且停的是槽位号大的那几条。
+    manager
+        .update_settings(web_settings_with_count(1))
+        .await
+        .unwrap();
+    for _ in 0..120 {
+        if manager.tunnels().await.len() <= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let left = manager.tunnels().await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].slot, first.slot);
+}
+
+fn web_settings_with_count(count: usize) -> WebSettings {
+    WebSettings {
+        conn: ConnSettings {
+            strict_exit_count: count,
+            ..ConnSettings::defaults()
+        },
+        ..WebSettings::default()
+    }
+    .normalized()
+}
+
+#[test]
+fn strict_exit_cap_treats_zero_as_disabled() {
+    assert_eq!(crate::config::strict_exit_cap(0, 20), 20);
+    assert_eq!(crate::config::strict_exit_cap(5, 20), 5);
+    assert_eq!(crate::config::strict_exit_cap(50, 20), 20);
+}
+
+#[tokio::test]
 async fn stale_bring_up_cannot_mark_tunnel_up() {
     let temporary = tempfile::tempdir().unwrap();
     let manager = manager(temporary.path());

@@ -2025,7 +2025,7 @@ const DEF = {
   health_interval:10, health_failures:3, health_timeout:6,
   warp_handshake_timeout:5,
   backoff_min:5, backoff_max:60, connect_budget:35,
-  max_tries:6, panel_debounce:1500, score_mode:'balanced', node_ttl:600,
+  max_tries:6, panel_debounce:1500, score_mode:'balanced', node_ttl:600, strict_exit_count:0,
   smart_selection:true, min_dwell_secs:60, switch_cooldown_secs:30, node_quarantine_secs:120,
 };
 function setV(id, v){ const el = $(id); if(el) el.value = (v == null ? '' : v); }
@@ -2074,6 +2074,7 @@ async function loadSettingsPage(){
     setV('#setMaxTries',        c.max_tries ?? DEF.max_tries);
     setV('#setPanelDebounce',   c.panel_debounce ?? DEF.panel_debounce);
     setV('#setNodeTtl',         c.node_ttl ?? DEF.node_ttl);
+    setV('#setStrictExitCount', c.strict_exit_count ?? DEF.strict_exit_count);
     $('#setScoreMode').value = c.score_mode || DEF.score_mode;
     $('#setAeadOnly').checked = !!c.aead_only;
     $('#setSmartSelection').checked = c.smart_selection !== false;
@@ -2518,6 +2519,7 @@ $('#setSave').onclick = async e => {
     max_tries:        getV('#setMaxTries', DEF.max_tries),
     panel_debounce:   getV('#setPanelDebounce', DEF.panel_debounce),
     node_ttl:         getV('#setNodeTtl', DEF.node_ttl),
+    strict_exit_count: getV('#setStrictExitCount', DEF.strict_exit_count),
     score_mode:       $('#setScoreMode').value,
     aead_only:        $('#setAeadOnly').checked,
     smart_selection:  $('#setSmartSelection').checked,

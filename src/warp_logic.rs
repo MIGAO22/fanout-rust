@@ -389,7 +389,17 @@ pub fn warp_pull_filters(on: bool, version: &str) -> Vec<String> {
     // 是在校验前把选项整条丢掉，所以这里是唯一能救的路子。
     // 反正这条链路本来就有 --route-nopull，丢掉的推送路由我们自己的
     // WARP 默认路由会补上，行为不变。
-    for name in ["tun-mtu", "link-mtu", "mssfix", "redirect-gateway"] {
+    // dhcp-option 同理：107 上节点推的正是这两条，redirect-gateway 被过滤器
+    // 丢掉之后日志里剩的还是 dhcp-option 的 Options error。它不致命（隧道照样
+    // Initialization Sequence Completed），但失败原因会被 classify 成「参数没被
+    // 接受」，把真正的掉线原因盖掉。命名空间里的 DNS 是我们自己写的，丢掉无影响。
+    for name in [
+        "tun-mtu",
+        "link-mtu",
+        "mssfix",
+        "redirect-gateway",
+        "dhcp-option",
+    ] {
         out.extend(command(&["--pull-filter", "ignore", name]));
     }
     out

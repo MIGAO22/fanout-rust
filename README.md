@@ -485,6 +485,19 @@ curl -v http://127.0.0.1:8899/你的basepath/
 journalctl -u fanout-rust | grep -E 'openvpn|tun0|redirect-gateway'
 ```
 
+Alpine/OpenRC 上没有 `journalctl`，改看 `/var/log/fanout-rust.log`，每条隧道自己的日志在
+`/var/lib/fanout/foN.log`。
+
+节点推送的 `redirect-gateway`、`dhcp-option` 在 openvpn 2.7 上会先按 PUSH-OPTIONS 上下文校验，
+`--route-nopull` 挡不住这个报错，所以这些选项统一由 `--pull-filter ignore` 在建连前整条丢掉。
+如果又看到「参数没被接受」，先确认参数真的下发了，再看日志里有没有对应的
+`Pushed option removed by filter`：两行同时出现说明报的是别的选项，不是已过滤的这两条。
+
+```bash
+ps -e -o args | grep -o 'pull-filter ignore [a-z-]*' | sort -u
+grep -h -e 'removed by filter' -e 'Options error' /var/lib/fanout/fo1.log | tail
+```
+
 ### 3x-ui 绑定不生效
 
 - 确认 3x-ui API token 可访问。

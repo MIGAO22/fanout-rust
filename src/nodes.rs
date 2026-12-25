@@ -85,10 +85,18 @@ pub async fn fetch_nodes_from(
     timeout: Duration,
     score_mode: &str,
 ) -> Result<Vec<Node>> {
-    let mut builder = Client::builder();
-    if !timeout.is_zero() {
-        builder = builder.timeout(timeout);
-    }
+    // 只限连接时间，读取阶段改用停顿超时：有些机器到 vpngate 只有 26KB/s，
+    // 1.3MB 的清单要跑 50 秒以上，按总时长掐断会永远停在半份数据上。
+    let mut builder = Client::builder().connect_timeout(Duration::from_secs(10));
+    let stall = if timeout.is_zero() {
+        Duration::from_secs(20)
+    } else {
+        timeout
+            .min(Duration::from_secs(20))
+            .max(Duration::from_secs(5))
+    };
+    let deadline = (!timeout.is_zero())
+        .then(|| tokio::time::Instant::now() + timeout.max(Duration::from_secs(120)));
     let client = builder
         .user_agent(concat!("fanout-rust/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -113,7 +121,21 @@ pub async fn fetch_nodes_from(
         anyhow::bail!("拉取节点列表失败: HTTP {}", resp.status().as_u16());
     }
     let mut raw = Vec::new();
-    while let Some(chunk) = resp.chunk().await.context("读取节点列表失败")? {
+    loop {
+        if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            anyhow::bail!("拉取节点列表超时，已收到 {} 字节", raw.len());
+        }
+        let chunk = tokio::time::timeout(stall, resp.chunk())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "节点列表传输停顿超过 {} 秒，已收到 {} 字节",
+                    stall.as_secs(),
+                    raw.len()
+                )
+            })?
+            .context("读取节点列表失败")?;
+        let Some(chunk) = chunk else { break };
         if raw.len().saturating_add(chunk.len()) > NODE_LIST_MAX_BYTES {
             anyhow::bail!("节点列表超过 {NODE_LIST_MAX_BYTES} 字节上限");
         }
@@ -132,7 +154,7 @@ async fn fetch_nodes_from_curl(
     let url = url.to_string();
     let key = key.to_string();
     let proxy = proxy.map(str::to_string);
-    let secs = timeout.as_secs().clamp(5, 120).to_string();
+    let secs = timeout.as_secs().clamp(10, 240).to_string();
     let body = tokio::task::spawn_blocking(move || {
         let mut command = Command::new("curl");
         command.args([
@@ -141,6 +163,11 @@ async fn fetch_nodes_from_curl(
             "5".to_string(),
             "--max-time".to_string(),
             secs,
+            // 慢但仍在推进的下载不能杀：只有低于 1KB/s 且持续 20 秒才放弃。
+            "--speed-limit".to_string(),
+            "1024".to_string(),
+            "--speed-time".to_string(),
+            "20".to_string(),
         ]);
         if !key.is_empty() {
             command.arg("-H").arg(format!("X-Fanout-Key: {key}"));

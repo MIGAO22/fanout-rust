@@ -95,7 +95,7 @@ impl NodeCache {
                 }
             }
         }
-        let nodes = fetch_nodes_scored(Duration::from_secs(25), score_mode).await?;
+        let nodes = fetch_nodes_scored(Duration::from_secs(120), score_mode).await?;
         self.replace(nodes).await;
         let s = self.inner.lock().await;
         Ok(selectable_nodes(&s.nodes, residential_only).len())
